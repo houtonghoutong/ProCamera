@@ -1,32 +1,63 @@
 import SwiftUI
+import UIKit
 
 /// Renders the professional viewfinder guide (L-shaped corner marks + smooth human outline)
 /// on top of the camera preview. `state` rect is in normalised 0–1 view coordinates (origin top-left).
+///
+/// 手势分工：双指缩放由取景器全屏容器接管（见 `CameraView`），这里只负责拖拽热区和双击复位。
 struct SilhouetteOverlayView: View {
     @Binding var state: SilhouetteState?
     var matchGreen: Bool = false
+    /// 全屏双指缩放的实时倍率。
+    var liveScale: CGFloat = 1
+
+    @State private var dragBase: CGRect?
+    @State private var isDragging = false
+    @State private var snappedX: CGFloat?
+    @State private var snappedY: CGFloat?
+    @State private var snapFeedback = UISelectionFeedbackGenerator()
+
+    /// 剪影中心离参考线多近（pt）时磁吸。
+    private let snapThreshold: CGFloat = 7
+    /// 中轴线与两条三分线。
+    private static let guides: [CGFloat] = [1.0 / 3.0, 0.5, 2.0 / 3.0]
+    private static let spring = Animation.spring(response: 0.25, dampingFraction: 0.85)
 
     var body: some View {
         GeometryReader { geo in
-            if let s = state {
-                let frame = normRect(s.rect, in: geo.size)
-                SilhouetteFigure(pose: s.pose, tone: SilhouetteTone(locked: s.isLocked, matched: matchGreen))
-                    .frame(width: frame.width, height: frame.height)
-                    .contentShape(PoseShape(pose: s.pose))
-                    // Only attach gestures when unlocked; locked silhouette is fully pass-through
-                    .modifier(SilhouetteGestureModifier(
-                        state: $state,
-                        frozen: s.isLocked,
-                        viewSize: geo.size
-                    ))
-                    .position(x: frame.midX, y: frame.midY)
-                    // Hit-testing only on the shape itself when unlocked
-                    .allowsHitTesting(!s.isLocked)
-                    .transition(.opacity)
+            ZStack {
+                // 让容器铺满全屏，但不在取景器上拦截点击（对焦仍然可用）。
+                Color.clear.allowsHitTesting(false)
+                if let s = state {
+                    let frame = normRect(s.rect, in: geo.size)
+                    if let snappedX {
+                        SnapGuide(horizontal: false, length: geo.size.height)
+                            .position(x: snappedX * geo.size.width, y: geo.size.height / 2)
+                    }
+                    if let snappedY {
+                        SnapGuide(horizontal: true, length: geo.size.width)
+                            .position(x: geo.size.width / 2, y: snappedY * geo.size.height)
+                    }
+                    SilhouetteFigure(pose: s.pose,
+                                     tone: SilhouetteTone(locked: s.isLocked, matched: matchGreen),
+                                     isLifted: isDragging)
+                        .frame(width: frame.width, height: frame.height)
+                        .scaleEffect(displayScale(for: s))
+                        .position(x: frame.midX, y: frame.midY)
+                        .allowsHitTesting(false)
+                    // 透明触控热区：至少 120×160pt，缩得很小时也点得到；锁定后完全让给取景器。
+                    SilhouetteDragHandle(
+                        viewSize: geo.size,
+                        isEnabled: !s.isLocked,
+                        onBegan: beginDrag,
+                        onChanged: { drag(by: $0, viewSize: geo.size) },
+                        onEnded: endDrag,
+                        onDoubleTap: resetSilhouette)
+                        .frame(width: max(frame.width, 120), height: max(frame.height, 160))
+                        .position(x: frame.midX, y: frame.midY)
+                }
             }
         }
-        // GeometryReader itself must not steal taps outside the shape frame
-        .allowsHitTesting(state?.isLocked == false && state != nil)
         .accessibilityHidden(true)
     }
 
@@ -36,6 +67,142 @@ struct SilhouetteOverlayView: View {
                y: r.origin.y * size.height,
                width: r.width  * size.width,
                height: r.height * size.height)
+    }
+
+    /// 双指缩放过程中的显示倍率，夹在 0.25x ~ 1.8x 之内，所以怎么捏都不会缩到看不见或撑出屏幕。
+    private func displayScale(for s: SilhouetteState) -> CGFloat {
+        guard liveScale != 1, s.scale > 0 else { return 1 }
+        let range = SilhouetteState.scaleRange
+        return min(range.upperBound, max(range.lowerBound, s.scale * liveScale)) / s.scale
+    }
+
+    // MARK: - Drag
+    private func beginDrag() {
+        guard let current = state, !current.isLocked else { return }
+        dragBase = current.rect
+        snapFeedback.prepare()
+        withAnimation(Self.spring) { isDragging = true }
+    }
+
+    /// `translation` 是相对拖拽起点的归一化位移。
+    private func drag(by translation: CGSize, viewSize: CGSize) {
+        guard var current = state, !current.isLocked, let base = dragBase else { return }
+        let (x, guideX) = snapped(base.midX + translation.width / viewSize.width, in: viewSize.width)
+        let (y, guideY) = snapped(base.midY + translation.height / viewSize.height, in: viewSize.height)
+        // 吸到新的参考线上时轻震一下。
+        if guideX != snappedX {
+            snappedX = guideX
+            if guideX != nil { snapFeedback.selectionChanged() }
+        }
+        if guideY != snappedY {
+            snappedY = guideY
+            if guideY != nil { snapFeedback.selectionChanged() }
+        }
+        current.rect.origin = CGPoint(x: x - base.width / 2, y: y - base.height / 2)
+        current.keepOnScreen()
+        state = current
+    }
+
+    private func endDrag() {
+        dragBase = nil
+        withAnimation(Self.spring) {
+            isDragging = false
+            snappedX = nil
+            snappedY = nil
+        }
+    }
+
+    /// 中心靠近中轴线或三分线时吸上去，返回吸附后的坐标和吸到的参考线。
+    private func snapped(_ center: CGFloat, in length: CGFloat) -> (CGFloat, CGFloat?) {
+        let guide = Self.guides.first { abs($0 - center) * length < snapThreshold }
+        return (guide ?? center, guide)
+    }
+
+    /// 双击剪影：回到 AI 建议的位置和大小。
+    private func resetSilhouette() {
+        guard var current = state, !current.isLocked else { return }
+        current.rect = current.defaultRect
+        snapFeedback.selectionChanged()
+        withAnimation(Self.spring) { state = current }
+    }
+}
+
+/// 剪影的透明拖拽热区。用 UIKit 手势而不是 SwiftUI 的 DragGesture，是因为它只认单指：
+/// 第二根手指落下时拖拽自动失败，把双指交给全屏缩放，捏合时剪影不会跟着手指乱跑。
+private struct SilhouetteDragHandle: UIViewRepresentable {
+    /// 取景器全屏尺寸，用来把位移换算成 0–1。
+    let viewSize: CGSize
+    let isEnabled: Bool
+    let onBegan: () -> Void
+    let onChanged: (CGSize) -> Void
+    let onEnded: () -> Void
+    let onDoubleTap: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(doubleTap)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.parent = self
+        view.isUserInteractionEnabled = isEnabled
+    }
+
+    final class Coordinator: NSObject {
+        var parent: SilhouetteDragHandle
+
+        init(parent: SilhouetteDragHandle) { self.parent = parent }
+
+        @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+            // 保险起见：只要热区里不止一根手指，就当作捏合，立即结束拖拽。
+            if pan.state == .began || pan.state == .changed, pan.numberOfTouches > 1 {
+                parent.onEnded()
+                return
+            }
+            switch pan.state {
+            case .began:
+                parent.onBegan()
+                parent.onChanged(.zero)
+            case .changed:
+                let translation = pan.translation(in: pan.view)
+                parent.onChanged(CGSize(width: translation.x / parent.viewSize.width,
+                                        height: translation.y / parent.viewSize.height))
+            case .ended, .cancelled, .failed:
+                parent.onEnded()
+            default:
+                break
+            }
+        }
+
+        @objc func handleDoubleTap(_ tap: UITapGestureRecognizer) {
+            guard tap.state == .ended else { return }
+            parent.onDoubleTap()
+        }
+    }
+}
+
+/// 磁吸时闪现的极细参考线。
+private struct SnapGuide: View {
+    let horizontal: Bool
+    let length: CGFloat
+
+    var body: some View {
+        Rectangle()
+            .fill(.white.opacity(0.6))
+            .frame(width: horizontal ? length : 0.75, height: horizontal ? 0.75 : length)
+            .shadow(color: .black.opacity(0.45), radius: 1)
+            .allowsHitTesting(false)
     }
 }
 
@@ -63,23 +230,27 @@ enum SilhouetteTone: Equatable {
 private struct SilhouetteFigure: View {
     let pose: PoseType
     let tone: SilhouetteTone
+    var isLifted = false
 
     var body: some View {
         let shape = PoseShape(pose: pose)
         ZStack {
-            // 极淡的微光填充 + 柔和细线勾勒
-            shape.fill(tone.color.opacity(0.08))
-            shape.stroke(tone.color.opacity(0.85),
+            // 极淡的微光填充 + 1.2pt 细线勾勒，配柔和深色外投影，亮背景上也看得清。
+            shape.fill(tone.color.opacity(isLifted ? 0.12 : 0.07))
+            shape.stroke(tone.color.opacity(isLifted ? 1 : 0.9),
                          style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
-                .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
+                .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
             if tone == .matched {
                 BreathingGlow(shape: shape, color: tone.color)
                     .transition(.opacity)
             }
             ViewfinderCorners()
-                .stroke(tone.color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
-                .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                .stroke(tone.color, style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
+                .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
         }
+        // 拖动时轻微"抬起"：放大 3%，松手回弹。
+        .scaleEffect(isLifted ? 1.03 : 1)
+        .animation(.spring(response: 0.25, dampingFraction: 0.85), value: isLifted)
         .animation(.easeInOut(duration: 0.35), value: tone)
     }
 }
@@ -123,79 +294,6 @@ struct ViewfinderCorners: Shape {
             path.addLine(to: CGPoint(x: corner.x + sx * length, y: corner.y))
         }
         return path
-    }
-}
-
-// MARK: - Gesture modifier
-
-private struct SilhouetteGestureModifier: ViewModifier {
-    @Binding var state: SilhouetteState?
-    let frozen: Bool
-    let viewSize: CGSize
-
-    // Stable base rect captured at drag start
-    @State private var dragBase: CGRect?
-    // Live scale applied during the pinch (shown in real-time)
-    @GestureState private var liveScale: CGFloat = 1.0
-
-    func body(content: Content) -> some View {
-        if frozen {
-            content
-        } else {
-            content
-                .scaleEffect(liveScale)
-                .simultaneousGesture(dragGesture)
-                .simultaneousGesture(pinchGesture)
-        }
-    }
-
-    // MARK: Drag — minimumDistance:4 prevents single-tap from triggering a move
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .global)
-            .onChanged { value in
-                guard var cur = state else { return }
-                // Latch the starting rect on first change event
-                if dragBase == nil { dragBase = cur.rect }
-                guard let base = dragBase else { return }
-
-                // Convert pixel delta → normalised 0-1 delta
-                let dx = value.translation.width  / viewSize.width
-                let dy = value.translation.height / viewSize.height
-
-                // Clamp so the silhouette cannot be dragged fully off-screen
-                let newX = (base.origin.x + dx).clamped(to: -base.width  * 0.5 ... 1.0 - base.width  * 0.5)
-                let newY = (base.origin.y + dy).clamped(to: -base.height * 0.5 ... 1.0 - base.height * 0.5)
-
-                cur.rect = CGRect(x: newX, y: newY, width: base.width, height: base.height)
-                state = cur
-            }
-            .onEnded { _ in dragBase = nil }
-    }
-
-    // MARK: Pinch — real-time scale via @GestureState, committed on end
-    private var pinchGesture: some Gesture {
-        MagnificationGesture(minimumScaleDelta: 0.02)
-            .updating($liveScale) { value, gestureState, _ in
-                gestureState = value
-            }
-            .onEnded { scale in
-                guard var cur = state else { return }
-                // Apply scale around the current centre
-                let newW = (cur.rect.width  * scale).clamped(to: 0.08 ... 1.0)
-                let newH = (cur.rect.height * scale).clamped(to: 0.08 ... 1.0)
-                let cx = cur.rect.midX
-                let cy = cur.rect.midY
-                cur.rect = CGRect(x: cx - newW / 2, y: cy - newH / 2,
-                                  width: newW, height: newH)
-                state = cur
-            }
-    }
-}
-
-// MARK: - Comparable clamping helper
-private extension Comparable {
-    func clamped(to range: ClosedRange<Self>) -> Self {
-        min(max(self, range.lowerBound), range.upperBound)
     }
 }
 

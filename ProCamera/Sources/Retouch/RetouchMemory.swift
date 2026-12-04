@@ -24,30 +24,83 @@ enum AestheticProfile {
     }
 }
 
-/// 一条"保存即学习"的成片参数记录。字段名与发给模型的 JSON 一致。
+/// 一条"保存即学习"的成片参数记录：场景、是否 ProRAW、基础风格，以及用户最终保留的全部非零微调参数。
 struct RetouchMemoryRecord: Codable, Equatable, Sendable {
     let mode: ShootingMode
+    let isRAW: Bool
     let style: String
-    let exposure: Double
-    let subjectEV: Double
-    let backgroundEV: Double
-    let warmth: Double
-    let contrast: Double
+    /// 参数名 → 数值，只含非零项（`RetouchParameter.rawValue`）。
+    let adjustments: [String: Double]
     let intensity: Double
     let timestamp: TimeInterval
 
     enum CodingKeys: String, CodingKey {
-        case mode, style, exposure, warmth, contrast, intensity, timestamp
+        case mode, style, intensity, timestamp
+        case isRAW = "is_raw"
+        case adjustments
+        // V0.5 及更早的记录只有下面五个字段，读取时换算到新刻度。
+        case exposure, warmth, contrast
         case subjectEV = "subject_ev"
         case backgroundEV = "background_ev"
+    }
+
+    init(mode: ShootingMode, isRAW: Bool, style: String,
+         adjustments: [RetouchParameter: Double], intensity: Double, timestamp: TimeInterval) {
+        self.mode = mode
+        self.isRAW = isRAW
+        self.style = style
+        self.adjustments = Dictionary(uniqueKeysWithValues: adjustments.map { ($0.key.rawValue, $0.value) })
+        self.intensity = intensity
+        self.timestamp = timestamp
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try fields.decode(ShootingMode.self, forKey: .mode)
+        style = try fields.decode(String.self, forKey: .style)
+        isRAW = (try? fields.decode(Bool.self, forKey: .isRAW)) ?? false
+        intensity = (try? fields.decode(Double.self, forKey: .intensity)) ?? 0.75
+        timestamp = try fields.decode(TimeInterval.self, forKey: .timestamp)
+        if let stored = try? fields.decode([String: Double].self, forKey: .adjustments) {
+            adjustments = stored.filter { RetouchParameter(rawValue: $0.key) != nil }
+        } else {
+            // 旧记录：色温原为 -15~15 且方向与现在的滑块相反，对比度原为 -10~15，统一换算到 -1~1。
+            var legacy: [String: Double] = [:]
+            func keep(_ key: CodingKeys, _ parameter: RetouchParameter, scale: Double = 1) {
+                guard let value = try? fields.decode(Double.self, forKey: key) else { return }
+                let converted = parameter.clamped(value * scale)
+                if converted != 0 { legacy[parameter.rawValue] = converted }
+            }
+            keep(.exposure, .exposure)
+            keep(.subjectEV, .subjectEV)
+            keep(.backgroundEV, .backgroundEV)
+            keep(.warmth, .warmth, scale: -1.0 / 15)
+            keep(.contrast, .contrast, scale: 1.0 / 40)
+            adjustments = legacy
+        }
+    }
+
+    /// 只写新格式的字段，旧字段不再写出。
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(mode, forKey: .mode)
+        try fields.encode(isRAW, forKey: .isRAW)
+        try fields.encode(style, forKey: .style)
+        try fields.encode(adjustments, forKey: .adjustments)
+        try fields.encode(intensity, forKey: .intensity)
+        try fields.encode(timestamp, forKey: .timestamp)
     }
 
     /// 发给模型的紧凑 JSON（不含时间戳，保留两位小数）。
     var promptJSON: String {
         func number(_ value: Double) -> String { String(format: "%.2f", value) }
-        return "{\"style\":\"\(style)\",\"exposure\":\(number(exposure)),\"subject_ev\":\(number(subjectEV)),"
-            + "\"background_ev\":\(number(backgroundEV)),\"warmth\":\(number(warmth)),"
-            + "\"contrast\":\(number(contrast)),\"intensity\":\(number(intensity))}"
+        let items = RetouchParameter.allCases.compactMap { parameter -> String? in
+            guard let value = adjustments[parameter.rawValue] else { return nil }
+            let text = number(value)
+            return text == "0.00" ? nil : "\"\(parameter.rawValue)\":\(text)"
+        }
+        return "{\"style\":\"\(style)\",\"is_raw\":\(isRAW),\"intensity\":\(number(intensity)),"
+            + "\"adjustments\":{\(items.joined(separator: ","))}}"
     }
 }
 
@@ -99,6 +152,8 @@ final class RetouchMemoryStore: ObservableObject {
 /// 一次 AI 智能调参请求附带的个性化上下文。
 struct RetouchAIContext: Sendable {
     let mode: ShootingMode
+    /// 照片源是否为 ProRAW，决定是否让模型输出 RAW 专属参数。
+    let isRAW: Bool
     let preference: String?
     let history: [RetouchMemoryRecord]
 

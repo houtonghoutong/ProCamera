@@ -16,7 +16,13 @@ struct PhotoGalleryView: View {
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var isComparing = false
+    @State private var retouchTab: RetouchTab = .style
     @StateObject private var retouch = RetouchSession()
+
+    private enum RetouchTab: String, CaseIterable {
+        case style, fineTune
+        var title: String { self == .style ? "风格" : "微调" }
+    }
 
     private var canRead: Bool { access == .authorized || access == .limited }
     private var photos: [CapturedPhoto] { capturedPhotos.isEmpty ? recentPhotos : capturedPhotos }
@@ -34,7 +40,7 @@ struct PhotoGalleryView: View {
                     if retouchMatchesSelection, let format = retouch.sourceFormat {
                         Text("原片 \(format)")
                     }
-                    if retouchMatchesSelection, retouch.recipe.style != .original, let edge = retouch.previewLongEdge {
+                    if retouchMatchesSelection, retouch.recipe.hasEffect, let edge = retouch.previewLongEdge {
                         Text("预览 \(edge) px")
                     }
                     if editAssetID != nil {
@@ -48,9 +54,7 @@ struct PhotoGalleryView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, editAssetID != nil ? 16 : 0)
             }
-            if retouchMatchesSelection, let tuning = retouch.recipe.tuning {
-                aiParameters(tuning)
-            }
+            aiSummary
 
             if photos.isEmpty {
                 if access == .notDetermined {
@@ -101,6 +105,11 @@ struct PhotoGalleryView: View {
         .onChange(of: retouch.recipe.hasEffect) { _, hasEffect in
             if !hasEffect { isComparing = false }
         }
+        .onChange(of: retouch.isTuning) { _, tuning in
+            // AI 调参完成后切到微调页，让用户直接看到每个滑块停在哪里。
+            guard !tuning, retouch.recipe.aiReason != nil else { return }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { retouchTab = .fineTune }
+        }
         .confirmationDialog("删除这张原图？", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
             if let deleteTarget {
                 Button("从系统相册删除", role: .destructive) { delete(deleteTarget) }
@@ -119,7 +128,7 @@ struct PhotoGalleryView: View {
             ForEach(photos) { photo in
                 let isSelected = selection == photo.id
                 let hasProxy = isSelected && retouch.assetID == photo.id && retouch.original != nil
-                let wantsOriginal = isSelected && retouch.recipe.style == .original
+                let wantsOriginal = isSelected && !retouch.recipe.hasEffect
                 let useProxy = hasProxy && !wantsOriginal
                 GalleryPhotoPage(photo: photo, shouldLoad: canRead && isSelected && !useProxy,
                                  fullResolution: wantsOriginal,
@@ -147,53 +156,33 @@ struct PhotoGalleryView: View {
         isComparing || !retouch.recipe.hasEffect ? retouch.original : (retouch.edited ?? retouch.original)
     }
 
-    private func aiParameters(_ tuning: RetouchTuning) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(tuning.reason.isEmpty ? "AI 调参" : tuning.reason)
+    /// AI 调参的思路说明。参数本身已经填进微调滑块，这里只留一行文字。
+    @ViewBuilder
+    private var aiSummary: some View {
+        if retouchMatchesSelection, let reason = retouch.recipe.aiReason {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("还原默认", action: retouch.resetToDefaults)
+                    .foregroundStyle(.yellow)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI：\(reason)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    if let summary = retouch.aiContextSummary {
+                        Text(summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button("还原", action: retouch.resetToDefaults)
                     .font(.caption.weight(.semibold))
                     .tint(.yellow)
                     .disabled(isBusy)
+                    .accessibilityHint("恢复默认风格和强度，并清空全部微调")
             }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 3), spacing: 5) {
-                parameterTag("风格 \(tuning.style.title)")
-                parameterTag("曝光 \(signed(tuning.exposure, decimals: 2)) EV")
-                parameterTag("人像 \(signed(tuning.subjectEV, decimals: 2)) EV", active: retouch.hasPortrait)
-                parameterTag("背景 \(signed(tuning.backgroundEV, decimals: 2)) EV", active: retouch.hasPortrait)
-                parameterTag("色温 \(signed(tuning.warmth, decimals: 1))")
-                parameterTag("对比度 \(signed(tuning.contrast, decimals: 1))")
-            }
-            if let summary = retouch.aiContextSummary {
-                Label(summary, systemImage: "person.crop.circle.badge.checkmark")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            if !retouch.hasPortrait {
-                Text("未识别到足量人物，仅应用全局调色。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, 16)
-    }
-
-    private func parameterTag(_ label: String, active: Bool = true) -> some View {
-        Text(label)
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(active ? .primary : .secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .frame(maxWidth: .infinity, minHeight: 22)
-            .background(.white.opacity(active ? 0.13 : 0.07), in: Capsule())
-            .accessibilityLabel(active ? label : "\(label)，未应用")
-    }
-
-    private func signed(_ value: Double, decimals: Int) -> String {
-        value.formatted(.number.precision(.fractionLength(0...decimals)).sign(strategy: .always(includingZero: false)))
     }
 
     private var retouchControls: some View {
@@ -206,6 +195,7 @@ struct PhotoGalleryView: View {
                     Button(action: retouch.requestAI) {
                         Label("AI 智能调参", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
+                            .foregroundStyle(.yellow)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
                             .background(.white.opacity(0.13), in: Capsule())
@@ -213,22 +203,29 @@ struct PhotoGalleryView: View {
                     .buttonStyle(.plain)
                     .disabled(!retouchMatchesSelection || !retouch.canEdit || retouch.isTuning || isBusy)
                     .opacity(retouch.canEdit && !retouch.isTuning ? 1 : 0.58)
-                    .accessibilityHint("点击后将压缩图发送到已配置的模型")
+                    .accessibilityHint("点击后将压缩图发送到已配置的模型，返回的参数会填进微调滑块")
                 }
                 .padding(.horizontal, 16)
             }
-            HStack(spacing: 12) {
-                Text("强度").font(.caption.weight(.semibold))
-                Slider(value: Binding(get: { retouch.recipe.strength }, set: retouch.setStrength), in: 0...1)
-                    .tint(.yellow)
-                    .accessibilityLabel("精修强度")
-                    .accessibilityValue("\(Int((retouch.recipe.strength * 100).rounded()))%")
-                    .disabled(!retouchMatchesSelection || !retouch.canEdit || retouch.recipe.style == .original || isBusy)
-                Text("\(Int((retouch.recipe.strength * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .frame(minWidth: 38, alignment: .trailing)
+
+            retouchTabSwitch
+
+            if retouchTab == .style {
+                strengthRow
+            } else {
+                FineTunePanel(parameters: retouch.availableParameters,
+                              adjustments: retouch.adjustments,
+                              touched: retouch.touched,
+                              isEnabled: retouchMatchesSelection && retouch.canEdit && !isBusy,
+                              onChange: retouch.setAdjustment,
+                              onReset: retouch.resetAdjustment,
+                              onResetAll: retouch.resetAdjustments)
+                if let hint = lockedParametersHint {
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .padding(.horizontal, 16)
 
             retouchStatus
             Button {
@@ -246,6 +243,67 @@ struct PhotoGalleryView: View {
             .disabled(!retouchMatchesSelection || !retouch.canSave || isBusy)
             .padding(.horizontal, 16)
         }
+    }
+
+    /// `风格 | 微调` 切换。微调页签上的数字是当前非零参数的个数。
+    private var retouchTabSwitch: some View {
+        HStack(spacing: 2) {
+            ForEach(RetouchTab.allCases, id: \.self) { tab in
+                let selected = retouchTab == tab
+                Button {
+                    guard !selected else { return }
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { retouchTab = tab }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(tab.title)
+                        if tab == .fineTune, !retouch.adjustments.isNeutral {
+                            Text("\(retouch.adjustments.nonZero.count)")
+                                .font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.black.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 30)
+                    .background(selected ? Color.yellow : .clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(.white.opacity(0.08), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("精修面板")
+    }
+
+    private var strengthRow: some View {
+        HStack(spacing: 12) {
+            Text("强度").font(.caption.weight(.semibold))
+            Slider(value: Binding(get: { retouch.recipe.strength }, set: retouch.setStrength), in: 0...1)
+                .tint(.yellow)
+                .accessibilityLabel("精修强度")
+                .accessibilityValue("\(Int((retouch.recipe.strength * 100).rounded()))%")
+                .disabled(!retouchMatchesSelection || !retouch.canEdit || retouch.recipe.style == .original || isBusy)
+            Text("\(Int((retouch.recipe.strength * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 38, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    /// 说明哪些参数因为画面或格式原因没有解锁。
+    private var lockedParametersHint: String? {
+        guard retouchMatchesSelection, retouch.canEdit else { return nil }
+        var parts: [String] = []
+        if !retouch.hasPortrait { parts.append("未识别到人像") }
+        if !retouch.isRAW { parts.append("非 ProRAW") }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: "、") + "，对应的专属参数未解锁"
     }
 
     private func styleButton(_ style: RetouchStyle) -> some View {

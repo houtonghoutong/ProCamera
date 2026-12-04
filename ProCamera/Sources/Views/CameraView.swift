@@ -12,6 +12,8 @@ struct CameraView: View {
 
     // Silhouette
     @State private var silhouette: SilhouetteState?
+    /// 全屏双指缩放的实时倍率，松手后归 1。
+    @GestureState private var silhouettePinch: CGFloat = 1
     @State private var isAnalyzing   = false
     @State private var analysisError: String?
     @State private var personBox: CGRect?
@@ -69,9 +71,8 @@ struct CameraView: View {
                 .ignoresSafeArea()
             focusOverlay
             if shootingMode == .portrait {
-                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch)
+                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch, liveScale: silhouettePinch)
                     .ignoresSafeArea()
-                    .allowsHitTesting(silhouette?.isLocked == false)
             } else if let grid = landscapeGrid {
                 CompositionGridOverlay(grid: grid)
                     .ignoresSafeArea()
@@ -90,6 +91,9 @@ struct CameraView: View {
             }
             .zIndex(3)
         }
+        // 双指缩放绑定在整个取景器上：剪影缩得再小，在屏幕任意位置张开手指都能放大。
+        // 锁定或没有剪影时手势整体让给取景器，不拦截点击对焦。
+        .simultaneousGesture(silhouetteMagnification, including: silhouetteIsEditable ? .all : .subviews)
         .task { await camera.setup() }
         .onChange(of: shootingMode) { _, _ in resetGuidesForModeChange() }
         .onAppear {
@@ -274,7 +278,7 @@ struct CameraView: View {
     @ViewBuilder
     private var bottomControls: some View {
         VStack(spacing: 12) {
-            if shootingMode == .portrait, silhouette != nil { silhouetteControls }
+            if shootingMode == .portrait, silhouette != nil { silhouetteBar }
 
             ShootingModeSwitch(mode: $shootingMode)
 
@@ -390,44 +394,71 @@ struct CameraView: View {
         }
     }
 
+    /// 剪影未锁定时的毛玻璃浮条：姿态切换 / 锁定 / 复位 / 清除。
+    /// 锁定后浮条收起，只留一枚小小的解锁胶囊，画面保持干净。
     @ViewBuilder
-    private var silhouetteControls: some View {
-        HStack(spacing: 16) {
-            // 锁定后隐藏姿态按钮，只保留解锁与关闭，保持画面极简。
-            if silhouette?.isLocked != true {
-            ForEach(PoseType.allCases, id: \.self) { pose in
-                Button(action: { changePose(pose) }) {
-                    Text(pose.label)
-                        .font(.caption2)
-                        .foregroundColor(silhouette?.pose == pose ? .black : .white)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Capsule().fill(
-                            silhouette?.pose == pose ? Color.yellow : Color.gray.opacity(0.4)))
-                }
-            }
-            }
-            Spacer()
-            if silhouette?.isLocked == false {
-                Button(action: lockSilhouette) {
-                    Label("锁定位置", systemImage: "lock.fill")
-                        .font(.caption).foregroundColor(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Capsule().fill(Color.blue.opacity(0.7)))
-                }
-            } else {
+    private var silhouetteBar: some View {
+        if let silhouette {
+            if silhouette.isLocked {
                 Button(action: unlockSilhouette) {
-                    Label("解锁", systemImage: "lock.open")
-                        .font(.caption).foregroundColor(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Capsule().fill(Color.orange.opacity(0.7)))
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
                 }
-            }
-            Button(action: clearSilhouette) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title3).foregroundColor(.red.opacity(0.85))
+                .buttonStyle(.plain)
+                .accessibilityLabel("解锁剪影")
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else {
+                HStack(spacing: 2) {
+                    ForEach(PoseType.allCases, id: \.self) { pose in
+                        let selected = silhouette.pose == pose
+                        Button(action: { changePose(pose) }) {
+                            Text(pose.shortLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 36)
+                                .background(selected ? Color.white : .clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(pose.label)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                    barDivider
+                    barButton("lock.open", label: "锁定剪影", action: lockSilhouette)
+                    barButton("arrow.counterclockwise", label: "复位剪影", action: resetSilhouette)
+                    barButton("xmark", label: "清除剪影", action: clearSilhouette)
+                }
+                .padding(4)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .padding(.horizontal, 16)
+    }
+
+    private var barDivider: some View {
+        Rectangle()
+            .fill(.white.opacity(0.18))
+            .frame(width: 1, height: 20)
+            .padding(.horizontal, 4)
+    }
+
+    private func barButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 38, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     // MARK: - Reason bubble
@@ -755,12 +786,34 @@ struct CameraView: View {
         }
     }
 
-    private func lockSilhouette()   { withAnimation(.easeInOut(duration: 0.25)) { silhouette?.isLocked = true } }
+    // MARK: - Silhouette editing
+    private var silhouetteIsEditable: Bool { shootingMode == .portrait && silhouette?.isLocked == false }
+
+    private var silhouetteMagnification: some Gesture {
+        MagnificationGesture()
+            .updating($silhouettePinch) { value, gestureState, _ in gestureState = value }
+            .onEnded { scale in
+                guard var current = silhouette, !current.isLocked else { return }
+                // 不加动画：实时缩放已经跟手，松手时画面大小不变。
+                current.scale(by: scale)
+                silhouette = current
+            }
+    }
+
+    private func lockSilhouette() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { silhouette?.isLocked = true }
+    }
     private func unlockSilhouette() {
-        withAnimation(.easeInOut(duration: 0.25)) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             silhouette?.isLocked = false
             isMatch = false
         }
+    }
+    /// 复位：回到 AI 建议的位置和大小。
+    private func resetSilhouette() {
+        guard var current = silhouette, !current.isLocked else { return }
+        current.rect = current.defaultRect
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { silhouette = current }
     }
     private func changePose(_ pose: PoseType) { silhouette?.pose = pose }
 }

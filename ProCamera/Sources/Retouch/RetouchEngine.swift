@@ -18,48 +18,15 @@ enum RetouchStyle: String, CaseIterable, Sendable {
     }
 }
 
-struct RetouchTuning: Decodable, Equatable, Sendable {
-    let style: RetouchStyle
-    let exposure: Double
-    let subjectEV: Double
-    let backgroundEV: Double
-    let warmth: Double
-    let contrast: Double
-    let reason: String
-
-    private enum CodingKeys: String, CodingKey {
-        case style, exposure, warmth, contrast, reason
-        case subjectEV = "subject_ev"
-        case backgroundEV = "background_ev"
-    }
-
-    init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        let value = try fields.decode(String.self, forKey: .style)
-        guard let style = RetouchStyle(rawValue: value), style != .original else {
-            throw DecodingError.dataCorruptedError(forKey: .style, in: fields, debugDescription: "Unknown retouch style")
-        }
-        self.style = style
-        exposure = Self.clamped(try fields.decode(Double.self, forKey: .exposure), to: -0.5...0.5)
-        subjectEV = Self.clamped(try fields.decode(Double.self, forKey: .subjectEV), to: 0...0.6)
-        backgroundEV = Self.clamped(try fields.decode(Double.self, forKey: .backgroundEV), to: -0.5...0.2)
-        warmth = Self.clamped(try fields.decode(Double.self, forKey: .warmth), to: -15...15)
-        contrast = Self.clamped(try fields.decode(Double.self, forKey: .contrast), to: -10...15)
-        reason = String(try fields.decode(String.self, forKey: .reason)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(15))
-    }
-
-    private static func clamped(_ value: Double, to limits: ClosedRange<Double>) -> Double {
-        value.isFinite ? min(limits.upperBound, max(limits.lowerBound, value)) : 0
-    }
-}
-
+/// 一张照片当前的精修配方：基础风格（按强度混合）+ 叠加在其上的全参数微调。
 struct RetouchRecipe: Equatable, Sendable {
     var style: RetouchStyle = .natural
     var strength: Double = 0.75
-    var tuning: RetouchTuning?
+    var adjustments = RetouchAdjustments()
+    /// 最近一次 AI 调参给出的思路，界面上显示一行说明。
+    var aiReason: String?
 
-    var hasEffect: Bool { style != .original && strength > 0 }
+    var hasEffect: Bool { (style != .original && strength > 0) || !adjustments.isNeutral }
 }
 
 enum RetouchError: LocalizedError {
@@ -92,6 +59,10 @@ struct RetouchPreview: Sendable {
     let mask: CIImage?
     let lighting: RetouchLighting?
     var sourceFormat: String? = nil
+    var isRAW = false
+    /// 生成 `original` 时用到的 RAW 专属参数，用来判断是否需要重新解码。
+    var rawAdjustments: [RetouchParameter: Double] = [:]
+    var sourceURL: URL? = nil
 }
 
 actor RetouchEngine {
@@ -101,13 +72,14 @@ actor RetouchEngine {
     private let workingSpace: CGColorSpace
     private let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-    private struct CachedGrade {
+    /// 风格层只和风格、强度有关，拖动微调滑块时直接复用。
+    private struct CachedBase {
         let previewID: UUID
         let style: RetouchStyle
-        let tuning: RetouchTuning?
+        let strength: Double
         let image: CIImage
     }
-    private var cachedGrade: CachedGrade?
+    private var cachedBase: CachedBase?
 
     init() {
         let space = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
@@ -122,8 +94,8 @@ actor RetouchEngine {
 
     func prepare(source: URL) throws -> RetouchPreview {
         try Task.checkCancellation()
-        cachedGrade = nil
-        let decoded = try decode(source, maxDimension: Self.previewLongEdge)
+        cachedBase = nil
+        let decoded = try decode(source, maxDimension: Self.previewLongEdge, raw: RetouchAdjustments())
         let proxy = try rasterize(decoded.image, colorSpace: decoded.colorSpace)
         try Task.checkCancellation()
         let request = VNGeneratePersonSegmentationRequest()
@@ -145,7 +117,22 @@ actor RetouchEngine {
         try Task.checkCancellation()
         let lighting = mask.flatMap { measureLighting(in: CIImage(cgImage: proxy), mask: $0) }
         return RetouchPreview(original: proxy, mask: lighting == nil ? nil : mask, lighting: lighting,
-                              sourceFormat: decoded.sourceFormat)
+                              sourceFormat: decoded.sourceFormat, isRAW: decoded.isRaw,
+                              rawAdjustments: [:], sourceURL: source)
+    }
+
+    /// RAW 专属参数（降噪、局部动态范围）只能在解码阶段生效，所以改它们时要重新解码预览图。
+    /// 人物蒙版沿用上一次的结果，只重新测量一次光照。
+    func reprepare(_ prepared: RetouchPreview, raw: RetouchAdjustments) throws -> RetouchPreview {
+        try Task.checkCancellation()
+        guard let source = prepared.sourceURL else { return prepared }
+        let decoded = try decode(source, maxDimension: Self.previewLongEdge, raw: raw)
+        let proxy = try rasterize(decoded.image, colorSpace: decoded.colorSpace)
+        try Task.checkCancellation()
+        let lighting = prepared.mask.flatMap { measureLighting(in: CIImage(cgImage: proxy), mask: $0) }
+        return RetouchPreview(original: proxy, mask: lighting == nil ? nil : prepared.mask, lighting: lighting,
+                              sourceFormat: prepared.sourceFormat, isRAW: prepared.isRAW,
+                              rawAdjustments: raw.rawValues, sourceURL: source)
     }
 
     static func personCoverage(in mask: CVPixelBuffer) -> Double {
@@ -169,19 +156,23 @@ actor RetouchEngine {
         try Task.checkCancellation()
         guard recipe.hasEffect else { return prepared.original }
         let original = CIImage(cgImage: prepared.original)
-        let graded: CIImage
-        if let cachedGrade, cachedGrade.previewID == prepared.id,
-           cachedGrade.style == recipe.style, cachedGrade.tuning == recipe.tuning {
-            graded = cachedGrade.image
-        } else {
-            let graph = gradeImage(original, prepared: prepared, recipe: recipe)
-            // Reuse the completed grade while dragging; only the final blend changes per frame.
-            let cached = context.createCGImage(graph, from: original.extent, format: .RGBAh, colorSpace: workingSpace)
-            graded = cached.map { CIImage(cgImage: $0) } ?? graph
-            cachedGrade = CachedGrade(previewID: prepared.id, style: recipe.style, tuning: recipe.tuning, image: graded)
+        var image = original
+        if recipe.style != .original && recipe.strength > 0 {
+            if let cachedBase, cachedBase.previewID == prepared.id,
+               cachedBase.style == recipe.style, cachedBase.strength == recipe.strength {
+                image = cachedBase.image
+            } else {
+                let graded = gradeImage(original, prepared: prepared, style: recipe.style)
+                let mixed = mix(graded, with: original, strength: recipe.strength)
+                // 风格层光栅化一次，之后拖动微调滑块时只重跑微调链路。
+                let cached = context.createCGImage(mixed, from: original.extent, format: .RGBAh, colorSpace: workingSpace)
+                image = cached.map { CIImage(cgImage: $0) } ?? mixed
+                cachedBase = CachedBase(previewID: prepared.id, style: recipe.style,
+                                        strength: recipe.strength, image: image)
+            }
         }
-        let image = mix(graded, with: original, strength: recipe.strength)
-        return try rasterize(image, colorSpace: prepared.original.colorSpace ?? displayP3)
+        let adjusted = apply(recipe.adjustments, to: image, mask: prepared.mask)
+        return try rasterize(adjusted, colorSpace: prepared.original.colorSpace ?? displayP3)
     }
 
     func aiJPEG(_ prepared: RetouchPreview) throws -> Data {
@@ -195,13 +186,18 @@ actor RetouchEngine {
         return jpeg
     }
 
+    /// 满分辨率导出：所有微调参数（含 ProRAW 专属参数）都应用到原图，另存为新文件。
     func export(source: URL, destination: URL, prepared: RetouchPreview, recipe: RetouchRecipe) throws {
         try Task.checkCancellation()
-        let decoded = try decode(source, maxDimension: nil)
-        let upright = recipe.hasEffect
-            ? mix(gradeImage(decoded.image, prepared: prepared, recipe: recipe), with: decoded.image,
-                  strength: recipe.strength)
-            : decoded.image
+        let decoded = try decode(source, maxDimension: nil, raw: recipe.adjustments)
+        var upright = decoded.image
+        if recipe.style != .original && recipe.strength > 0 {
+            upright = mix(gradeImage(upright, prepared: prepared, style: recipe.style), with: upright,
+                          strength: recipe.strength)
+        }
+        if !recipe.adjustments.isNeutral {
+            upright = apply(recipe.adjustments, to: upright, mask: prepared.mask)
+        }
         let inverse: CGImagePropertyOrientation
         switch decoded.orientation {
         case .left: inverse = .right
@@ -236,9 +232,10 @@ actor RetouchEngine {
         let orientation: CGImagePropertyOrientation
         let exif: [CFString: Any]?
         let sourceFormat: String?
+        let isRaw: Bool
     }
 
-    private func decode(_ url: URL, maxDimension: CGFloat?) throws -> DecodedImage {
+    private func decode(_ url: URL, maxDimension: CGFloat?, raw: RetouchAdjustments) throws -> DecodedImage {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw RetouchError.unreadableImage }
         let index = CGImageSourceGetPrimaryImageIndex(source)
         let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
@@ -252,19 +249,33 @@ actor RetouchEngine {
         let isRaw = isDNG || type?.conforms(to: .rawImage) == true
 
         if isRaw {
-            guard let raw = CIRAWFilter(imageURL: url) else { throw RetouchError.unreadableImage }
-            orientation = taggedOrientation ?? raw.orientation
-            raw.orientation = .up
-            if raw.isLuminanceNoiseReductionSupported {
-                raw.luminanceNoiseReductionAmount = min(0.24, raw.luminanceNoiseReductionAmount)
+            guard let filter = CIRAWFilter(imageURL: url) else { throw RetouchError.unreadableImage }
+            orientation = taggedOrientation ?? filter.orientation
+            filter.orientation = .up
+            // 0 表示沿用文件自带的默认值，1 表示拉到最大。
+            if filter.isLuminanceNoiseReductionSupported {
+                let base = min(0.24, filter.luminanceNoiseReductionAmount)
+                filter.luminanceNoiseReductionAmount = base + Float(raw[.luminanceNR]) * (1 - base)
             }
-            if raw.isSharpnessSupported { raw.sharpnessAmount = min(0.30, max(0.18, raw.sharpnessAmount)) }
+            if filter.isColorNoiseReductionSupported {
+                let base = filter.colorNoiseReductionAmount
+                filter.colorNoiseReductionAmount = base + Float(raw[.colorNR]) * (1 - base)
+            }
+            let boost = Float(raw[.rawBoost])
+            if boost > 0 {
+                if filter.isLocalToneMapSupported {
+                    let base = filter.localToneMapAmount
+                    filter.localToneMapAmount = base + boost * (1 - base)
+                }
+                filter.boostShadowAmount = min(2, filter.boostShadowAmount + boost * 0.6)
+            }
+            if filter.isSharpnessSupported { filter.sharpnessAmount = min(0.30, max(0.18, filter.sharpnessAmount)) }
             if let maxDimension {
-                let longEdge = max(raw.nativeSize.width, raw.nativeSize.height)
+                let longEdge = max(filter.nativeSize.width, filter.nativeSize.height)
                 let decodeLimit = maxDimension * 1.25
-                if longEdge > decodeLimit { raw.scaleFactor = Float(decodeLimit / longEdge) }
+                if longEdge > decodeLimit { filter.scaleFactor = Float(decodeLimit / longEdge) }
             }
-            guard let result = raw.outputImage else { throw RetouchError.unreadableImage }
+            guard let result = filter.outputImage else { throw RetouchError.unreadableImage }
             image = result
             colorSpace = displayP3
         } else {
@@ -300,7 +311,7 @@ actor RetouchEngine {
         else { sourceFormat = type?.preferredFilenameExtension?.uppercased() }
         return DecodedImage(image: result, colorSpace: colorSpace, orientation: orientation,
                             exif: properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
-                            sourceFormat: sourceFormat)
+                            sourceFormat: sourceFormat, isRaw: isRaw)
     }
 
     private func rasterize(_ image: CIImage, colorSpace: CGColorSpace) throws -> CGImage {
@@ -360,35 +371,178 @@ actor RetouchEngine {
         return Double(rgba[0])
     }
 
-    private func gradeImage(_ original: CIImage, prepared: RetouchPreview, recipe: RetouchRecipe) -> CIImage {
-        let tuning = recipe.tuning
-        let global = exposure(original, ev: tuning?.exposure ?? 0)
-        let temperature = tuning?.warmth ?? 0
-        let contrast = 1 + (tuning?.contrast ?? 0) / 100
-        let base = global.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: contrast])
+    // MARK: - 全参数微调
+
+    /// 把微调参数应用到图像上。只执行非零的参数，预览与导出共用同一条链路。
+    private func apply(_ a: RetouchAdjustments, to image: CIImage, mask: CIImage?) -> CIImage {
+        let extent = image.extent
+        let longEdge = max(extent.width, extent.height)
+        // 以预览尺寸为 1 的倍率，导出原图时半径类参数按比例放大，保持观感一致。
+        let scale = longEdge / Self.previewLongEdge
+        var out = image
+
+        // 人像局部：先按蒙版分区调整，再叠加全局参数。
+        let subjectEV = a[.subjectEV]
+        let backgroundEV = a[.backgroundEV]
+        if let mask, subjectEV != 0 || backgroundEV != 0 {
+            let feathered = scaledMask(mask, to: extent).clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(0.75, scale * 1.6)])
+                .cropped(to: extent)
+            let subject = exposure(out, ev: subjectEV)
+            let background = exposure(out, ev: backgroundEV)
+            out = blend(subject, over: background, using: feathered).cropped(to: extent)
+        }
+
+        if a[.exposure] != 0 { out = exposure(out, ev: a[.exposure]) }
+        if let curve = toneCurve(a) {
+            out = out.applyingFilter("CIToneCurve", parameters: curve).cropped(to: extent)
+        }
+        let warmth = a[.warmth]
+        let tint = a[.tint]
+        if warmth != 0 || tint != 0 {
+            // 目标白点越冷画面越暖，所以正值（更暖 / 偏洋红）要降低目标色温、负向偏移色调。
+            out = out.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0),
+                "inputTargetNeutral": CIVector(x: 6500 - warmth * 1200, y: -tint * 70)
+            ]).cropped(to: extent)
+        }
+        if a[.vibrance] != 0 {
+            out = out.applyingFilter("CIVibrance", parameters: [kCIInputAmountKey: a[.vibrance] * 0.9])
+        }
+        if a[.saturation] != 0 {
+            out = out.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 + a[.saturation]])
+        }
+        if a[.clarity] != 0 {
+            // 清晰度是局部反差：在感知空间里做，正负两档都不会改变整体亮度。
+            // CIUnsharpMask 不接受负强度，负向改用大半径模糊按比例回混。
+            let clarity = a[.clarity]
+            let radius = longEdge * 0.011
+            let perceptual = out.applyingFilter("CILinearToSRGBToneCurve")
+            let detailed: CIImage
+            if clarity > 0 {
+                detailed = perceptual.applyingFilter("CIUnsharpMask", parameters: [
+                    kCIInputRadiusKey: radius, kCIInputIntensityKey: clarity * 0.9
+                ]).cropped(to: extent)
+            } else {
+                let soft = perceptual.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                    .cropped(to: extent)
+                detailed = soft.applyingFilter("CIDissolveTransition", parameters: [
+                    kCIInputTargetImageKey: perceptual, kCIInputTimeKey: 1 + clarity * 0.6
+                ]).cropped(to: extent)
+            }
+            out = detailed.applyingFilter("CISRGBToneCurveToLinear").cropped(to: extent)
+        }
+        let sharpness = a[.sharpness]
+        if sharpness > 0 {
+            out = out.applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: 0.4 + sharpness * 0.8])
+        } else if sharpness < 0 {
+            out = out.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: -sharpness * 1.6 * scale])
+                .cropped(to: extent)
+        }
+        if a[.vignette] != 0 { out = vignette(a[.vignette], on: out, extent: extent) }
+        if a[.grain] > 0 { out = grain(a[.grain], on: out, extent: extent, scale: scale) }
+        return out
+    }
+
+    /// 高光、阴影、黑点、对比度合成一条五点曲线（CIToneCurve 在感知空间插值）。
+    private func toneCurve(_ a: RetouchAdjustments) -> [String: Any]? {
+        let shadows = a[.shadows]
+        let highlights = a[.highlights]
+        let black = a[.blackPoint]
+        let contrast = a[.contrast]
+        guard shadows != 0 || highlights != 0 || black != 0 || contrast != 0 else { return nil }
+        // 五个控制点依次对应黑场、阴影、中灰、高光、白场。
+        let y0 = (black >= 0 ? 0.08 : 0.10) * black - 0.04 * contrast
+        let y1 = 0.25 + (black >= 0 ? 0.05 : 0.07) * black
+            + (shadows >= 0 ? 0.20 : 0.21) * shadows - 0.07 * contrast
+        let y2 = 0.5 + 0.05 * shadows
+        let y3 = 0.75 + (highlights >= 0 ? 0.20 : 0.32) * highlights + 0.07 * contrast
+        let y4 = 1.0 + (highlights >= 0 ? 0.14 : 0.08) * highlights + 0.05 * contrast
+        func point(_ x: Double, _ y: Double) -> CIVector { CIVector(x: x, y: min(1.3, max(-0.2, y))) }
+        return [
+            "inputPoint0": point(0, y0), "inputPoint1": point(0.25, y1), "inputPoint2": point(0.5, y2),
+            "inputPoint3": point(0.75, y3), "inputPoint4": point(1, y4)
+        ]
+    }
+
+    /// 正值压暗四周，负值提亮四周。
+    private func vignette(_ amount: Double, on image: CIImage, extent: CGRect) -> CIImage {
+        let radius = hypot(extent.width, extent.height) / 2
+        let strength = abs(amount) * 0.85
+        let edge = amount > 0
+            ? CIColor(red: 0, green: 0, blue: 0, alpha: strength)
+            : CIColor(red: 1, green: 1, blue: 1, alpha: strength * 0.6)
+        guard let gradient = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+            "inputRadius0": radius * 0.45, "inputRadius1": radius,
+            "inputColor0": CIColor(red: 0, green: 0, blue: 0, alpha: 0),
+            "inputColor1": edge
+        ])?.outputImage else { return image }
+        return gradient.cropped(to: extent)
+            .applyingFilter("CISourceOverCompositing", parameters: [kCIInputBackgroundImageKey: image])
+            .cropped(to: extent)
+    }
+
+    /// 0 为无颗粒。颗粒在感知空间里叠加：噪点减去 0.5 后按强度缩放，再与画面做滤色，
+    /// 平均亮度不变，暗部颗粒比高光更明显（接近胶片的观感）。
+    private func grain(_ amount: Double, on image: CIImage, extent: CGRect, scale: CGFloat) -> CIImage {
+        guard let noise = CIFilter(name: "CIRandomGenerator")?.outputImage else { return image }
+        // 导出原图时把噪点放大到与预览同样的相对颗粒大小。
+        let sized = (scale > 1.01 ? noise.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : noise)
+            .cropped(to: extent)
+        // 随机噪点的颜色通道和 alpha 互不相关，直接取颜色会被随机透明度带偏。
+        // alpha 通道本身就是均匀随机数，用它生成不透明灰度噪点，再轻微模糊，让颗粒更柔和。
+        let alphaOnly = CIVector(x: 0, y: 0, z: 0, w: 1)
+        let gray = sized.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": alphaOnly, "inputGVector": alphaOnly, "inputBVector": alphaOnly,
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ]).clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 0.7 * scale])
+            .cropped(to: extent)
+        // 减去 0.5、乘以强度，得到以 0 为中心的增量（三个通道都读灰度的 R）。
+        let gain = 0.3 * amount
+        let weights = CIVector(x: gain, y: 0, z: 0, w: 0)
+        let delta = gray.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": weights, "inputGVector": weights, "inputBVector": weights,
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: -0.5 * gain, y: -0.5 * gain, z: -0.5 * gain, w: 1)
+        ])
+        // 滤色（s + d − s·d）在这里等价于 d + s·(1 − d)：既不会让透明度累加到 2，
+        // 又能让正负增量都生效；直接用加法合成会把 alpha 加到 2，后续滤镜按预乘处理时画面会被减半。
+        let perceptual = image.applyingFilter("CILinearToSRGBToneCurve")
+        let textured = delta.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: perceptual])
+            .applyingFilter("CIColorClamp")
+            .cropped(to: extent)
+        return textured.applyingFilter("CISRGBToneCurveToLinear").cropped(to: extent)
+    }
+
+    // MARK: - 基础风格
+
+    private func gradeImage(_ original: CIImage, prepared: RetouchPreview, style: RetouchStyle) -> CIImage {
+        guard style != .original else { return original }
         guard let mask = prepared.mask else {
-            return grade(base, style: recipe.style, warmth: temperature, protectedSubject: false)
+            return grade(original, style: style, protectedSubject: false)
                 .applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputHighlightAmount": 0.94, "inputShadowAmount": recipe.style == .natural ? 0.07 : 0.0
+                    "inputHighlightAmount": 0.94, "inputShadowAmount": style == .natural ? 0.07 : 0.0
                 ]).cropped(to: original.extent)
         }
         let backlight = prepared.lighting?.subjectLift ?? 0
-        let subjectEV = tuning?.subjectEV ?? backlight
-        let backgroundEV = tuning?.backgroundEV ?? (recipe.style == .cinematic ? -0.15 : 0)
-        var backgroundBase = exposure(base, ev: backgroundEV)
-        if recipe.style == .cinematic {
+        var backgroundBase = exposure(original, ev: style == .cinematic ? -0.15 : 0)
+        if style == .cinematic {
             backgroundBase = backgroundBase.applyingFilter("CIVignette", parameters: [
                 kCIInputIntensityKey: 0.20, kCIInputRadiusKey: 1.8
             ])
         }
-        let background = grade(backgroundBase, style: recipe.style, warmth: temperature, protectedSubject: false)
+        let background = grade(backgroundBase, style: style, protectedSubject: false)
             .applyingFilter("CIHighlightShadowAdjust", parameters: [
                 "inputHighlightAmount": backlight > 0 ? 0.74 : 0.87, "inputShadowAmount": 0.0
             ])
-        let subject = grade(exposure(base, ev: subjectEV), style: recipe.style,
-                            warmth: temperature * 0.45, protectedSubject: true)
+        let subject = grade(exposure(original, ev: backlight), style: style, protectedSubject: true)
             .applyingFilter("CIHighlightShadowAdjust", parameters: [
-                "inputHighlightAmount": 0.92, "inputShadowAmount": subjectEV > 0 ? 0.12 : 0.04
+                "inputHighlightAmount": 0.92, "inputShadowAmount": backlight > 0 ? 0.12 : 0.04
             ])
         let radius = max(0.75, max(original.extent.width, original.extent.height) / Self.previewLongEdge * 1.6)
         let feathered = scaledMask(mask, to: original.extent).clampedToExtent()
@@ -422,11 +576,11 @@ actor RetouchEngine {
         ])
     }
 
-    private func grade(_ image: CIImage, style: RetouchStyle, warmth: Double, protectedSubject: Bool) -> CIImage {
+    private func grade(_ image: CIImage, style: RetouchStyle, protectedSubject: Bool) -> CIImage {
         let offset: Double = style == .film ? 315 : 0
         let tuned = image.applyingFilter("CITemperatureAndTint", parameters: [
             "inputNeutral": CIVector(x: 6500, y: 0),
-            "inputTargetNeutral": CIVector(x: 6500 + warmth * 23 + (protectedSubject ? offset * 0.3 : offset),
+            "inputTargetNeutral": CIVector(x: 6500 + (protectedSubject ? offset * 0.3 : offset),
                                           y: style == .film && !protectedSubject ? -7 : 0)
         ])
         switch style {

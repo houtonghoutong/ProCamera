@@ -158,6 +158,7 @@ final class PlacementAPIClient {
     }
 
     // MARK: - AI 智能调参（带个性化审美上下文）
+    // 返回值会直接填进精修页的微调滑块，字段名与 RetouchParameter.rawValue 一致。
     func requestRetouchTuning(jpeg: Data, context: RetouchAIContext) async throws -> RetouchTuning {
         if APIConfig.useMock {
             return try decodeResponse(RetouchTuning.self, from: mockTuning(context: context))
@@ -166,17 +167,26 @@ final class PlacementAPIClient {
         var prompt = """
         你是摄影调色顾问。分析照片光线和气氛，只返回用于本地处理的 JSON 参数。
         保护肤色和高光，只建议曝光与调色，不改变五官、人物形态或画面内容。
-        JSON 字段：style（natural、film 或 cinematic），exposure（-0.5 至 0.5 EV），
-        subject_ev（0 至 0.6 EV），background_ev（-0.5 至 0.2 EV），warmth（-15 至 15 的调色值），
-        contrast（-10 至 15 的对比度值），reason（15 字以内简体中文的修图思路）。所有数值必须为 JSON 数字。
-        曝光参数为全局及局部偏移；建议轻微调节，日光不要无故变暖。无人物时 subject_ev 返回 0。
+        JSON 字段：style（natural、film 或 cinematic），reason（15 字以内简体中文的修图思路），
+        以及下列数值参数。所有数值必须为 JSON 数字，未建议调整的参数不要输出该字段：
+        exposure、subject_ev、background_ev（-1 至 1，单位 EV）；
+        highlights、shadows、contrast、black_point、warmth、tint、vibrance、saturation、sharpness、clarity、vignette（-1 至 1）；
+        grain（0 至 1）。
+        所有参数都是相对原图的偏移，0 表示不调整。建议轻微调节，日光不要无故变暖。
         """
+        if context.isRAW {
+            prompt += """
+
+            本次照片为 Apple ProRAW，可额外输出 luminance_nr、color_nr、raw_boost（0 至 1），
+            分别对应 RAW 亮度降噪、RAW 色彩降噪和局部动态范围；非 RAW 照片不要输出这三个字段。
+            """
+        }
         prompt += "\n\n【场景模式】\(context.mode.promptName)。"
         switch context.mode {
         case .portrait:
             prompt += "以人物为主体，优先保证肤色干净、面部亮度合适，subject_ev 与 background_ev 用于区分人物与背景。"
         case .landscape:
-            prompt += "以风景/静物为主体，重点调整全局曝光、对比度与色温；画面中没有明确人物主体时 subject_ev 返回 0。"
+            prompt += "以风景/静物为主体，重点调整全局曝光、对比度与色温；画面中没有明确人物主体时 subject_ev 与 background_ev 返回 0。"
         }
         if let preference = context.preference {
             prompt += "\n\n【用户的\(context.mode.promptName)审美偏好】\(preference)\n请在不违背当前画面真实光线的前提下尽量贴合这份偏好。"
@@ -186,12 +196,13 @@ final class PlacementAPIClient {
             prompt += """
 
 
-            【用户近期保存的同类成片参数（最新在前）】
+            【用户近期保存的同类成片完整微调参数（最新在前）】
             \(lines.joined(separator: "\n"))
-            这些只代表用户的审美倾向，拍摄时的光线与当前照片不同。必须结合当前画面实际的明暗、反差与色温动态换算，不可照搬数值。
+            adjustments 是用户亲手微调后最终保留的非零参数（键名与上面的字段一致），intensity 是基础风格的强度。
+            这些只代表用户的调色习惯，拍摄时的光线与当前照片不同。必须结合当前画面实际的明暗、反差与色温动态换算，不可照搬数值。
             """
         }
-        let content = try await imageResponse(jpeg: jpeg, prompt: prompt, maxTokens: 220)
+        let content = try await imageResponse(jpeg: jpeg, prompt: prompt, maxTokens: 360)
         return try decodeResponse(RetouchTuning.self, from: content)
     }
 
@@ -202,30 +213,37 @@ final class PlacementAPIClient {
         switch context.mode {
         case .portrait:
             style = "natural"
-            values = ["exposure": 0.06, "subject_ev": 0.25, "background_ev": -0.08, "warmth": 2, "contrast": 1]
+            values = ["exposure": 0.06, "subject_ev": 0.25, "background_ev": -0.08, "warmth": 0.12,
+                      "contrast": 0.04, "highlights": -0.10, "shadows": 0.08, "vibrance": 0.06]
         case .landscape:
             style = "natural"
-            values = ["exposure": 0.0, "subject_ev": 0, "background_ev": -0.05, "warmth": -2, "contrast": 6]
+            values = ["exposure": 0.0, "subject_ev": 0, "background_ev": 0, "warmth": -0.12,
+                      "contrast": 0.15, "highlights": -0.18, "shadows": 0.10, "vibrance": 0.12,
+                      "clarity": 0.10, "vignette": 0.08]
+        }
+        if context.isRAW {
+            values["luminance_nr"] = 0.3
+            values["color_nr"] = 0.3
+            values["raw_boost"] = 0.25
         }
         if !context.history.isEmpty {
             let count = Double(context.history.count)
-            func average(_ value: (RetouchMemoryRecord) -> Double) -> Double {
-                context.history.map(value).reduce(0, +) / count
+            var totals: [String: Double] = [:]
+            for record in context.history {
+                for (key, value) in record.adjustments { totals[key, default: 0] += value }
             }
-            let history: [String: Double] = [
-                "exposure": average(\.exposure), "subject_ev": average(\.subjectEV),
-                "background_ev": average(\.backgroundEV), "warmth": average(\.warmth), "contrast": average(\.contrast)
-            ]
-            for (key, value) in history { values[key] = ((values[key] ?? 0) + value) / 2 }
+            for (key, total) in totals {
+                let average = total / count
+                values[key] = ((values[key] ?? 0) + average) / 2
+            }
             if let latest = context.history.first?.style, ["natural", "film", "cinematic"].contains(latest) {
                 style = latest
             }
         }
         let reason = context.history.isEmpty ? "本地模拟调参" : "模拟·参考\(context.history.count)条记忆"
         func number(_ key: String) -> String { String(format: "%.3f", values[key] ?? 0) }
-        return "{\"style\":\"\(style)\",\"exposure\":\(number("exposure")),\"subject_ev\":\(number("subject_ev")),"
-            + "\"background_ev\":\(number("background_ev")),\"warmth\":\(number("warmth")),"
-            + "\"contrast\":\(number("contrast")),\"reason\":\"\(reason)\"}"
+        let fields = values.keys.sorted().map { "\"\($0)\":\(number($0))" }.joined(separator: ",")
+        return "{\"style\":\"\(style)\",\(fields),\"reason\":\"\(reason)\"}"
     }
 
     private func imageResponse(jpeg: Data, prompt: String, maxTokens: Int) async throws -> String {
