@@ -1,0 +1,650 @@
+import SwiftUI
+import AVFoundation
+import UIKit
+import CoreMedia
+
+@MainActor
+struct CameraView: View {
+
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var camera = CameraManager()
+    private let tracker = VisionTracker()
+
+    // Silhouette
+    @State private var silhouette: SilhouetteState?
+    @State private var isAnalyzing   = false
+    @State private var analysisError: String?
+    @State private var personBox: CGRect?
+    @State private var isMatch       = false
+    @State private var lastAlignmentHaptic: TimeInterval = -.infinity
+
+    @State private var recommendedLens: CameraLens?
+    @State private var lensSelectionRevision = 0
+
+    // AI tip card (light_tip + reason), auto-fades after a few seconds
+    @State private var aiTipText: String?
+    @State private var aiTipGeneration = 0
+
+    // UI state
+    @State private var showSettings        = false
+    @State private var diagExpanded        = false
+    @State private var captureError: String?
+    @State private var isCapturingPhoto = false
+    @State private var shutterSequence = 0
+    @State private var capturedPhotos: [CapturedPhoto] = []
+    @State private var showGallery = false
+
+    // Focus overlay
+    @State private var focusPoint: CGPoint?
+    @State private var focusDismissal: Task<Void, Never>?
+    @State private var exposureBias: Float = 0
+    @State private var exposureDragStart: Float?
+
+    // Haptic
+    private let haptic = UIImpactFeedbackGenerator(style: .medium)
+    @State private var shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
+
+    // Latest video frame — used for the API snapshot (never used for final photo)
+    @State private var lastSampleBuffer: CMSampleBuffer?
+
+    @AppStorage("isLevelEnabled") private var isLevelEnabled = true
+    @AppStorage("opensRetouchAfterCapture") private var opensRetouchAfterCapture = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            CameraPreviewView(session: camera.session,
+                              canAdjustExposure: focusPoint != nil,
+                              onTapFocus: showFocusAt,
+                              onExposureDrag: adjustExposure)
+                .ignoresSafeArea()
+            focusOverlay
+            SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch)
+                .ignoresSafeArea()
+                .allowsHitTesting(silhouette?.isLocked == false)
+            ViewfinderLevel(isEnabled: isLevelEnabled, isInForeground: scenePhase == .active)
+                .zIndex(1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            directionOverlay
+            shutterCurtain.zIndex(2)
+            topControls.zIndex(3)
+            VStack {
+                Spacer()
+                bottomControls
+            }
+            .zIndex(3)
+        }
+        .task { await camera.setup() }
+        .onAppear {
+            wireVisionTracker()
+            shutterHaptic.prepare()
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(camera: camera, isLevelEnabled: $isLevelEnabled,
+                         opensRetouchAfterCapture: $opensRetouchAfterCapture)
+        }
+        .fullScreenCover(isPresented: $showGallery) {
+            PhotoGalleryView(capturedPhotos: $capturedPhotos)
+        }
+    }
+
+    @ViewBuilder
+    private var focusOverlay: some View {
+        if let focusPoint {
+            GeometryReader { geo in
+                let x = min(geo.size.width - 34, max(34, focusPoint.x * geo.size.width))
+                let y = min(geo.size.height - 54, max(54, focusPoint.y * geo.size.height))
+                FocusExposureIndicator(bias: exposureBias,
+                                       sunOffset: x + 58 <= geo.size.width ? 46 : -46)
+                    .position(x: x, y: y)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var directionOverlay: some View {
+        if let hint = directionHintText() {
+            VStack {
+                Spacer()
+                Text(hint)
+                    .font(.title2.bold())
+                    .foregroundColor(.white)
+                    .padding(10)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(10)
+                    .padding(.bottom, 160)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var shutterCurtain: some View {
+        Color.black
+            .keyframeAnimator(initialValue: 0.0, trigger: shutterSequence) { curtain, opacity in
+                curtain.opacity(opacity)
+            } keyframes: { _ in
+                MoveKeyframe(0.85)
+                LinearKeyframe(0.0, duration: 0.12)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private var topControls: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top) {
+                DiagnosticsPanel(info: camera.diagnostics, isExpanded: $diagExpanded)
+                Spacer()
+                Button(action: { isLevelEnabled.toggle() }) {
+                    Image(systemName: "level")
+                        .font(.title2)
+                        .foregroundStyle(isLevelEnabled ? .yellow : .white)
+                        .frame(width: 44, height: 44)
+                        .background(.black.opacity(0.5), in: Circle())
+                }
+                .accessibilityLabel("水平仪")
+                .accessibilityValue(isLevelEnabled ? "已开启" : "已关闭")
+                Button(action: { showSettings = true }) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.title2)
+                        .foregroundColor(.white)
+                        .padding(8)
+                        .background(Color.black.opacity(0.5))
+                        .clipShape(Circle())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            if let captureError {
+                HStack(spacing: 8) {
+                    Label(captureError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: { self.captureError = nil }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .frame(width: 36, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭拍照错误")
+                }
+                .foregroundStyle(.white)
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .background(.red, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 16)
+            }
+            if let sessionError = camera.diagnostics.sessionError {
+                Text(sessionError)
+                    .font(.caption2)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+                    .allowsHitTesting(false)
+            }
+            if let lens = recommendedLens, lens.id != camera.currentLens?.id {
+                Button(action: { selectLens(lens) }) {
+                    Label("建议切至 \(lens.label)", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(.black.opacity(0.7), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            if let error = analysisError {
+                reasonBubble(error, color: .red.opacity(0.9))
+            } else if let tip = aiTipText {
+                reasonBubble(tip, color: .white.opacity(0.85))
+                    .transition(.opacity)
+            }
+            Spacer()
+        }
+        .allowsHitTesting(true)
+    }
+
+    // MARK: - Focus ring trigger
+    private func showFocusAt(viewPoint: CGPoint, devicePoint: CGPoint) {
+        exposureDragStart = nil
+        exposureBias = 0
+        withAnimation(.easeIn(duration: 0.15)) { focusPoint = viewPoint }
+        camera.focusAndExpose(at: devicePoint)
+        scheduleFocusDismissal()
+    }
+
+    private func scheduleFocusDismissal() {
+        focusDismissal?.cancel()
+        focusDismissal = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil }
+        }
+    }
+
+    private func adjustExposure(_ drag: CameraPreviewView.ExposureDrag) {
+        switch drag {
+        case .began:
+            guard focusPoint != nil else { return }
+            focusDismissal?.cancel()
+            exposureDragStart = exposureBias
+        case .changed(let verticalDistance):
+            guard let start = exposureDragStart else { return }
+            let bias = min(2, max(-2, start - Float(verticalDistance / 55)))
+            guard bias != exposureBias else { return }
+            exposureBias = bias
+            camera.setExposureBias(bias)
+        case .ended:
+            guard exposureDragStart != nil else { return }
+            exposureDragStart = nil
+            scheduleFocusDismissal()
+        }
+    }
+
+    // MARK: - Bottom controls
+    @ViewBuilder
+    private var bottomControls: some View {
+        VStack(spacing: 12) {
+            if silhouette != nil { silhouetteControls }
+
+            HStack(spacing: 0) {
+                galleryButton
+                Spacer()
+                shutterButton
+                Spacer()
+                analysisControls
+            }
+            .padding(.horizontal, 20)
+
+            lensSelector
+        }
+        .padding(.bottom, 32)
+        .background(
+            LinearGradient(colors: [.clear, .black.opacity(0.7)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+        )
+    }
+
+    private var galleryButton: some View {
+        Button(action: { showGallery = true }) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.14))
+                if let image = capturedPhotos.last?.thumbnail {
+                    Image(decorative: image, scale: 1)
+                        .resizable().scaledToFill()
+                        .transition(.opacity)
+                } else {
+                    Image(systemName: "photo").foregroundStyle(.white)
+                }
+            }
+            .frame(width: 52, height: 52)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.5)))
+            .id(capturedPhotos.last?.id)
+            .transition(.opacity)
+            .frame(width: 72)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("照片回看")
+    }
+
+    private var shutterButton: some View {
+        // Analysis does not block the shutter; one photo can be captured at a time.
+        Button(action: capturePhoto) {
+            Circle()
+                .fill(Color.white)
+                .frame(width: 72, height: 72)
+                .overlay(
+                    Circle().stroke(Color.white.opacity(0.5), lineWidth: 4)
+                        .frame(width: 84, height: 84)
+                )
+                .overlay {
+                    if isCapturingPhoto { ProgressView().tint(.black.opacity(0.7)) }
+                }
+        }
+        .buttonStyle(ShutterButtonStyle(prepareHaptic: { shutterHaptic.prepare() }))
+        .keyframeAnimator(initialValue: 1.0, trigger: shutterSequence) { button, scale in
+            button.scaleEffect(scale)
+        } keyframes: { _ in
+            MoveKeyframe(0.86)
+            SpringKeyframe(1.0, duration: 0.24, spring: .snappy)
+        }
+        .disabled(isCapturingPhoto)
+        .opacity(isCapturingPhoto ? 0.55 : 1)
+        .accessibilityLabel("拍照")
+    }
+
+    private var analysisControls: some View {
+        VStack(spacing: 6) {
+            Button(action: findPosition) {
+                VStack(spacing: 2) {
+                    Image(systemName: "person.crop.rectangle").font(.system(size: 22))
+                    Text("找位置").font(.caption2)
+                }
+                .foregroundStyle(isAnalyzing ? .gray : .white)
+                .frame(minWidth: 44, minHeight: 44)
+            }
+            .disabled(isAnalyzing)
+            let isRaw = camera.useProRAW && camera.supportsProRAW
+            Text(isRaw ? "RAW" : "HEIF")
+                .font(.caption2.bold())
+                .foregroundColor(isRaw ? .yellow : .white)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.black.opacity(0.5))
+                .cornerRadius(4)
+        }
+        .frame(width: 72)
+    }
+
+    @ViewBuilder
+    private var lensSelector: some View {
+        HStack(spacing: 8) {
+            ForEach(camera.availableLenses) { lens in
+                Button(action: { selectLens(lens) }) {
+                    Text(lens.label)
+                        .font(.caption.bold())
+                        .foregroundColor(camera.currentLens?.id == lens.id ? .black : .white)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(camera.currentLens?.id == lens.id
+                                           ? Color.yellow : Color.black.opacity(0.5))
+                        )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var silhouetteControls: some View {
+        HStack(spacing: 16) {
+            ForEach(PoseType.allCases, id: \.self) { pose in
+                Button(action: { changePose(pose) }) {
+                    Text(pose.label)
+                        .font(.caption2)
+                        .foregroundColor(silhouette?.pose == pose ? .black : .white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(
+                            silhouette?.pose == pose ? Color.yellow : Color.gray.opacity(0.4)))
+                }
+            }
+            Spacer()
+            if silhouette?.isLocked == false {
+                Button(action: lockSilhouette) {
+                    Label("锁定位置", systemImage: "lock.fill")
+                        .font(.caption).foregroundColor(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Capsule().fill(Color.blue.opacity(0.7)))
+                }
+            } else {
+                Button(action: unlockSilhouette) {
+                    Label("解锁", systemImage: "lock.open")
+                        .font(.caption).foregroundColor(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Capsule().fill(Color.orange.opacity(0.7)))
+                }
+            }
+            Button(action: clearSilhouette) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3).foregroundColor(.red.opacity(0.85))
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Reason bubble
+    @ViewBuilder
+    private func reasonBubble(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.subheadline).foregroundColor(.black)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(color)
+            .cornerRadius(20)
+            .shadow(radius: 4)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .allowsHitTesting(false)
+    }
+
+    // MARK: - Direction hint
+    private func directionHintText() -> String? {
+        guard silhouette?.isLocked == true,
+              let person = personBox,
+              let target = silhouette?.rect,
+              !isMatch else { return nil }
+        return directionHint(person: person, target: target)?.text
+    }
+
+    // MARK: - Wire video tracker
+    private func wireVisionTracker() {
+        camera.videoSampleHandler = { [weak tracker] buffer in
+            guard let tracker else { return }
+            // Store latest frame for API snapshot (analysis only, never used as final photo)
+            Task { @MainActor in self.lastSampleBuffer = buffer }
+            tracker.processBuffer(buffer)
+        }
+        tracker.onDetection = { [self] boxes in
+            guard let target = silhouette, target.isLocked else { return }
+            let best = boxes.max { first, second in
+                let a = iou(first, target.rect)
+                let b = iou(second, target.rect)
+                return a == b ? first.width * first.height < second.width * second.height : a < b
+            }
+            personBox = best
+            if let person = best {
+                let score = iou(person, target.rect)
+                let newMatch = SilhouetteAlignment.matches(overlap: score, wasMatching: isMatch)
+                let now = ProcessInfo.processInfo.systemUptime
+                if newMatch && !isMatch && now - lastAlignmentHaptic >= SilhouetteAlignment.hapticCooldown {
+                    lastAlignmentHaptic = now
+                    haptic.impactOccurred()
+                }
+                isMatch = newMatch
+            } else {
+                isMatch = false
+            }
+        }
+    }
+
+    // MARK: - Find position
+    private func findPosition() {
+        guard !isAnalyzing else { return }
+        isAnalyzing = true
+        analysisError = nil
+        recommendedLens = nil
+        dismissAITip()
+        let selectionRevision = lensSelectionRevision
+
+        // Build a downsampled thumbnail from the latest AVCaptureVideoDataOutput frame
+        // (lastSampleBuffer) and send it to the API for composition analysis.
+        // This path never touches the preview layer and is completely separate from
+        // the AVCapturePhotoOutput pipeline — it has nothing to do with the final photo.
+        Task {
+            defer {
+                isAnalyzing = false
+                isMatch = false
+                personBox = nil
+            }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                let image = capturePreviewSnapshot()
+                let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.currentLens?.id ?? "1x")
+                guard result.box.count == 4 else {
+                    throw PlacementAPIError.jsonParseError("box 数组长度 \(result.box.count) != 4")
+                }
+
+                // Coordinate normalisation compatibility:
+                // OpenAI/Gemini return 0–1 floats; Qwen (Alibaba Bailian) may return
+                // 0–1000 integers. Detect by checking whether any value exceeds 1.0
+                // and divide the whole array by 1000 if so.
+                var box = result.box
+                if box.contains(where: { $0 > 1.0 }) {
+                    box = box.map { $0 / 1000.0 }
+                }
+
+                silhouette = SilhouetteState(
+                    rect: CGRect(x: box[0], y: box[1], width: box[2], height: box[3]),
+                    pose: result.pose, isLocked: false)
+
+                // A manual selection made while the request was in flight takes precedence.
+                if selectionRevision == lensSelectionRevision,
+                   let id = result.recommendedLens, id != camera.currentLens?.id {
+                    recommendedLens = camera.availableLenses.first { $0.id == id }
+                }
+
+                // Combined AI tip card (light_tip + reason), auto-fades after a few seconds
+                showAITip(lightTip: result.lightTip, reason: result.reason)
+            } catch {
+                analysisError = error.localizedDescription
+                silhouette = SilhouetteState(
+                    rect: CGRect(x: 0.25, y: 0.10, width: 0.50, height: 0.80),
+                    pose: .fullBody, isLocked: false)
+            }
+        }
+    }
+
+    private func selectLens(_ lens: CameraLens) {
+        lensSelectionRevision += 1
+        recommendedLens = nil
+        focusDismissal?.cancel()
+        focusPoint = nil
+        exposureDragStart = nil
+        camera.switchLens(to: lens)
+    }
+
+    private func clearSilhouette() {
+        silhouette = nil
+        isMatch = false
+        personBox = nil
+        recommendedLens = nil
+        dismissAITip()
+    }
+
+    // MARK: - AI tip card (light_tip + reason), auto-fades after a few seconds
+    private func showAITip(lightTip: String?, reason: String) {
+        let parts = [lightTip, reason].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return }
+        let generation = aiTipGeneration
+        withAnimation(.easeIn(duration: 0.2)) { aiTipText = parts.joined(separator: " · ") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            guard generation == aiTipGeneration else { return }
+            dismissAITip()
+        }
+    }
+
+    private func dismissAITip() {
+        aiTipGeneration += 1
+        withAnimation(.easeOut(duration: 0.4)) { aiTipText = nil }
+    }
+
+    // MARK: - Preview snapshot for API
+    private func capturePreviewSnapshot() -> UIImage {
+        if let buffer = lastSampleBuffer,
+           let pixelBuffer = CMSampleBufferGetImageBuffer(buffer) {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            let context = CIContext()
+            let longEdge = max(ciImage.extent.width, ciImage.extent.height)
+            let scale = min(1.0, 768.0 / longEdge)
+            let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            if let cg = context.createCGImage(scaled, from: scaled.extent) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return UIImage()
+    }
+
+    // MARK: - Capture photo
+    private func capturePhoto() {
+        guard !isCapturingPhoto else { return }
+        isCapturingPhoto = true
+        captureError = nil
+        shutterSequence += 1
+        shutterHaptic.impactOccurred(intensity: 1)
+        shutterHaptic.prepare()
+        Task {
+            defer { isCapturingPhoto = false }
+            do {
+                let photo = try await camera.capturePhoto()
+                withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }
+                if opensRetouchAfterCapture, !showSettings, scenePhase == .active { showGallery = true }
+            } catch {
+                let details = error as NSError
+                captureError = "拍照失败：\(details.localizedDescription)"
+            }
+        }
+    }
+
+    private func lockSilhouette()   { silhouette?.isLocked = true }
+    private func unlockSilhouette() { silhouette?.isLocked = false; isMatch = false }
+    private func changePose(_ pose: PoseType) { silhouette?.pose = pose }
+}
+
+@MainActor
+private struct ViewfinderLevel: View {
+    let isEnabled: Bool
+    let isInForeground: Bool
+
+    @StateObject private var sensor = LevelSensor()
+
+    var body: some View {
+        let roll = sensor.rollDegrees ?? 0
+        let isLevel = sensor.rollDegrees != nil && abs(roll) <= 1.5
+        Capsule()
+            .fill(isLevel ? Color.green : Color.white.opacity(0.45))
+            .frame(width: 64, height: 2)
+            .rotationEffect(.degrees(isLevel ? 0 : roll))
+            .scaleEffect(x: isLevel ? 1.15 : 1, y: 1)
+            .animation(.easeOut(duration: 0.15), value: isLevel)
+            .opacity(isEnabled ? 1 : 0)
+            .onAppear {
+                if isEnabled && isInForeground { sensor.start() }
+            }
+            .onChange(of: isEnabled && isInForeground) { _, shouldMeasure in
+                if shouldMeasure { sensor.start() } else { sensor.stop() }
+            }
+            .onDisappear { sensor.stop() }
+    }
+}
+
+private struct ShutterButtonStyle: ButtonStyle {
+    var prepareHaptic: () -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(response: 0.2, dampingFraction: 0.62), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { prepareHaptic() }
+            }
+    }
+}
+
+private struct FocusExposureIndicator: View {
+    let bias: Float
+    let sunOffset: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(.yellow, lineWidth: 1.5)
+                .frame(width: 66, height: 66)
+            Capsule().fill(.yellow.opacity(0.65)).frame(width: 1, height: 100)
+                .offset(x: sunOffset)
+            Image(systemName: "sun.max.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.yellow)
+                .padding(3)
+                .background(.black.opacity(0.6), in: Circle())
+                .offset(x: sunOffset, y: -CGFloat(bias) * 20)
+        }
+        .accessibilityHidden(true)
+    }
+}

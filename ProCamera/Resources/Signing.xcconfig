@@ -1,0 +1,6 @@
+// Defaults for a fresh checkout. Use LocalSigning.xcconfig for a device build.
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = com.procamera.app
+PROCAMERA_KEYCHAIN_IDENTIFIER = $(PRODUCT_BUNDLE_IDENTIFIER)
+
+#include? "LocalSigning.xcconfig"
