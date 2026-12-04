@@ -37,9 +37,16 @@ struct PhotoGalleryView: View {
                     if retouchMatchesSelection, retouch.recipe.style != .original, let edge = retouch.previewLongEdge {
                         Text("预览 \(edge) px")
                     }
+                    if editAssetID != nil {
+                        Spacer(minLength: 4)
+                        ShootingModeSwitch(mode: Binding(get: { retouch.mode }, set: retouch.setMode),
+                                           isEnabled: retouchMatchesSelection && !isBusy && !retouch.isTuning)
+                            .accessibilityHint("AI 智能调参会按所选场景参考对应的审美偏好和修图记忆")
+                    }
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, editAssetID != nil ? 16 : 0)
             }
             if retouchMatchesSelection, let tuning = retouch.recipe.tuning {
                 aiParameters(tuning)
@@ -159,6 +166,11 @@ struct PhotoGalleryView: View {
                 parameterTag("背景 \(signed(tuning.backgroundEV, decimals: 2)) EV", active: retouch.hasPortrait)
                 parameterTag("色温 \(signed(tuning.warmth, decimals: 1))")
                 parameterTag("对比度 \(signed(tuning.contrast, decimals: 1))")
+            }
+            if let summary = retouch.aiContextSummary {
+                Label(summary, systemImage: "person.crop.circle.badge.checkmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             if !retouch.hasPortrait {
                 Text("未识别到足量人物，仅应用全局调色。")

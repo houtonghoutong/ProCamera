@@ -21,6 +21,14 @@ struct CameraView: View {
     @State private var recommendedLens: CameraLens?
     @State private var lensSelectionRevision = 0
 
+    // 人像 / 风景双模式
+    @State private var shootingMode: ShootingMode = .portrait
+    @State private var analysisGeneration = 0
+    @State private var landscapeGrid: CompositionGrid?
+    @State private var landscapeTip: String?
+    @State private var autoSwitch: AutoLensSwitch?
+    @State private var autoSwitchGeneration = 0
+
     // AI tip card (light_tip + reason), auto-fades after a few seconds
     @State private var aiTipText: String?
     @State private var aiTipGeneration = 0
@@ -41,7 +49,8 @@ struct CameraView: View {
     @State private var exposureDragStart: Float?
 
     // Haptic
-    private let haptic = UIImpactFeedbackGenerator(style: .medium)
+    private let haptic = UIImpactFeedbackGenerator(style: .light)
+    private let lensSwitchHaptic = UIImpactFeedbackGenerator(style: .soft)
     @State private var shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     // Latest video frame — used for the API snapshot (never used for final photo)
@@ -59,9 +68,15 @@ struct CameraView: View {
                               onExposureDrag: adjustExposure)
                 .ignoresSafeArea()
             focusOverlay
-            SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch)
-                .ignoresSafeArea()
-                .allowsHitTesting(silhouette?.isLocked == false)
+            if shootingMode == .portrait {
+                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(silhouette?.isLocked == false)
+            } else if let grid = landscapeGrid {
+                CompositionGridOverlay(grid: grid)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+            }
             ViewfinderLevel(isEnabled: isLevelEnabled, isInForeground: scenePhase == .active)
                 .zIndex(1)
                 .allowsHitTesting(false)
@@ -76,6 +91,7 @@ struct CameraView: View {
             .zIndex(3)
         }
         .task { await camera.setup() }
+        .onChange(of: shootingMode) { _, _ in resetGuidesForModeChange() }
         .onAppear {
             wireVisionTracker()
             shutterHaptic.prepare()
@@ -188,7 +204,14 @@ struct CameraView: View {
                     .background(Color.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
                     .allowsHitTesting(false)
             }
-            if let lens = recommendedLens, lens.id != camera.currentLens?.id {
+            if let info = autoSwitch {
+                autoSwitchToast(info)
+            }
+            if shootingMode == .landscape, landscapeTip != nil || landscapeGrid != nil {
+                landscapeGuideCard
+                    .transition(.opacity)
+            }
+            if shootingMode == .portrait, let lens = recommendedLens, lens.id != camera.currentLens?.id {
                 Button(action: { selectLens(lens) }) {
                     Label("建议切至 \(lens.label)", systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold))
@@ -251,7 +274,9 @@ struct CameraView: View {
     @ViewBuilder
     private var bottomControls: some View {
         VStack(spacing: 12) {
-            if silhouette != nil { silhouetteControls }
+            if shootingMode == .portrait, silhouette != nil { silhouetteControls }
+
+            ShootingModeSwitch(mode: $shootingMode)
 
             HStack(spacing: 0) {
                 galleryButton
@@ -323,10 +348,14 @@ struct CameraView: View {
 
     private var analysisControls: some View {
         VStack(spacing: 6) {
-            Button(action: findPosition) {
+            let isPortrait = shootingMode == .portrait
+            Button(action: isPortrait ? findPosition : findLandscape) {
                 VStack(spacing: 2) {
-                    Image(systemName: "person.crop.rectangle").font(.system(size: 22))
-                    Text("找位置").font(.caption2)
+                    Image(systemName: isPortrait ? "person.crop.rectangle" : "mountain.2").font(.system(size: 22))
+                    Text(isPortrait ? "找位置" : "AI 风景取景")
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .foregroundStyle(isAnalyzing ? .gray : .white)
                 .frame(minWidth: 44, minHeight: 44)
@@ -364,6 +393,8 @@ struct CameraView: View {
     @ViewBuilder
     private var silhouetteControls: some View {
         HStack(spacing: 16) {
+            // 锁定后隐藏姿态按钮，只保留解锁与关闭，保持画面极简。
+            if silhouette?.isLocked != true {
             ForEach(PoseType.allCases, id: \.self) { pose in
                 Button(action: { changePose(pose) }) {
                     Text(pose.label)
@@ -373,6 +404,7 @@ struct CameraView: View {
                         .background(Capsule().fill(
                             silhouette?.pose == pose ? Color.yellow : Color.gray.opacity(0.4)))
                 }
+            }
             }
             Spacer()
             if silhouette?.isLocked == false {
@@ -431,7 +463,7 @@ struct CameraView: View {
             tracker.processBuffer(buffer)
         }
         tracker.onDetection = { [self] boxes in
-            guard let target = silhouette, target.isLocked else { return }
+            guard shootingMode == .portrait, let target = silhouette, target.isLocked else { return }
             let best = boxes.max { first, second in
                 let a = iou(first, target.rect)
                 let b = iou(second, target.rect)
@@ -446,9 +478,11 @@ struct CameraView: View {
                     lastAlignmentHaptic = now
                     haptic.impactOccurred()
                 }
-                isMatch = newMatch
-            } else {
-                isMatch = false
+                if newMatch != isMatch {
+                    withAnimation(.easeInOut(duration: 0.35)) { isMatch = newMatch }
+                }
+            } else if isMatch {
+                withAnimation(.easeInOut(duration: 0.35)) { isMatch = false }
             }
         }
     }
@@ -461,6 +495,7 @@ struct CameraView: View {
         recommendedLens = nil
         dismissAITip()
         let selectionRevision = lensSelectionRevision
+        let generation = analysisGeneration
 
         // Build a downsampled thumbnail from the latest AVCaptureVideoDataOutput frame
         // (lastSampleBuffer) and send it to the API for composition analysis.
@@ -476,6 +511,8 @@ struct CameraView: View {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 let image = capturePreviewSnapshot()
                 let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.currentLens?.id ?? "1x")
+                // 请求期间切换了拍摄模式，结果作废。
+                guard generation == analysisGeneration else { return }
                 guard result.box.count == 4 else {
                     throw PlacementAPIError.jsonParseError("box 数组长度 \(result.box.count) != 4")
                 }
@@ -502,6 +539,7 @@ struct CameraView: View {
                 // Combined AI tip card (light_tip + reason), auto-fades after a few seconds
                 showAITip(lightTip: result.lightTip, reason: result.reason)
             } catch {
+                guard generation == analysisGeneration else { return }
                 analysisError = error.localizedDescription
                 silhouette = SilhouetteState(
                     rect: CGRect(x: 0.25, y: 0.10, width: 0.50, height: 0.80),
@@ -513,10 +551,142 @@ struct CameraView: View {
     private func selectLens(_ lens: CameraLens) {
         lensSelectionRevision += 1
         recommendedLens = nil
+        dismissAutoSwitch()
         focusDismissal?.cancel()
         focusPoint = nil
         exposureDragStart = nil
         camera.switchLens(to: lens)
+    }
+
+    // MARK: - AI 风景取景
+    private func findLandscape() {
+        guard !isAnalyzing else { return }
+        isAnalyzing = true
+        analysisError = nil
+        dismissAITip()
+        let selectionRevision = lensSelectionRevision
+        let generation = analysisGeneration
+        let currentID = camera.currentLens?.id ?? "1x"
+        let available = camera.availableLenses.map(\.id)
+
+        Task {
+            defer { isAnalyzing = false }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                let image = capturePreviewSnapshot()
+                let result = try await PlacementAPIClient.shared.requestLandscape(
+                    image: image, currentLens: currentID, availableLenses: available)
+                // 请求期间切换了拍摄模式，结果作废。
+                guard generation == analysisGeneration, shootingMode == .landscape else { return }
+
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    landscapeGrid = result.compositionGrid == .none ? nil : result.compositionGrid
+                    landscapeTip = result.moveTip
+                }
+
+                // 请求期间用户手动点过焦段时，始终尊重手动选择，不再自动切镜。
+                if selectionRevision == lensSelectionRevision,
+                   let id = result.recommendedLens,
+                   let previous = camera.currentLens, id != previous.id,
+                   let target = camera.availableLenses.first(where: { $0.id == id }) {
+                    autoSwitchLens(to: target, from: previous, reason: result.reason)
+                } else if let reason = result.reason {
+                    showAITip(lightTip: nil, reason: reason)
+                }
+            } catch {
+                guard generation == analysisGeneration else { return }
+                analysisError = error.localizedDescription
+            }
+        }
+    }
+
+    private func autoSwitchLens(to target: CameraLens, from previous: CameraLens, reason: String?) {
+        focusDismissal?.cancel()
+        focusPoint = nil
+        exposureDragStart = nil
+        camera.switchLens(to: target)
+        lensSwitchHaptic.impactOccurred()
+        autoSwitchGeneration += 1
+        let generation = autoSwitchGeneration
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            autoSwitch = AutoLensSwitch(previous: previous, target: target, reason: reason)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            guard generation == autoSwitchGeneration else { return }
+            dismissAutoSwitch()
+        }
+    }
+
+    private func undoAutoSwitch() {
+        guard let info = autoSwitch else { return }
+        selectLens(info.previous)
+    }
+
+    private func dismissAutoSwitch() {
+        autoSwitchGeneration += 1
+        guard autoSwitch != nil else { return }
+        withAnimation(.easeOut(duration: 0.3)) { autoSwitch = nil }
+    }
+
+    private func clearLandscapeGuide() {
+        withAnimation(.easeOut(duration: 0.3)) {
+            landscapeGrid = nil
+            landscapeTip = nil
+            analysisError = nil
+        }
+    }
+
+    private func resetGuidesForModeChange() {
+        // 丢弃在途请求的结果，并清掉另一个模式留下的引导。
+        analysisGeneration += 1
+        clearSilhouette()
+        clearLandscapeGuide()
+        dismissAutoSwitch()
+    }
+
+    private func autoSwitchToast(_ info: AutoLensSwitch) -> some View {
+        HStack(spacing: 8) {
+            Text("✨ 已自动切至 \(info.target.label)" + (info.reason.map { " · \($0)" } ?? ""))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("撤销", action: undoAutoSwitch)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.yellow)
+                .frame(minWidth: 44, minHeight: 36)
+                .accessibilityHint("切回 \(info.previous.label)")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 3)
+        .background(.black.opacity(0.55), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.5))
+        .padding(.horizontal, 16)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private var landscapeGuideCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "viewfinder").foregroundStyle(.yellow)
+            Text(landscapeTip ?? "已显示构图辅助线")
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("清除引导", action: clearLandscapeGuide)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
+                .background(.white.opacity(0.18), in: Capsule())
+                .buttonStyle(.plain)
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 5)
+        .background(.black.opacity(0.5), in: Capsule())
+        .padding(.horizontal, 16)
     }
 
     private func clearSilhouette() {
@@ -564,6 +734,8 @@ struct CameraView: View {
     // MARK: - Capture photo
     private func capturePhoto() {
         guard !isCapturingPhoto else { return }
+        // 记录按下快门这一刻的拍摄模式，精修页会自动带入。
+        let mode = shootingMode
         isCapturingPhoto = true
         captureError = nil
         shutterSequence += 1
@@ -573,6 +745,7 @@ struct CameraView: View {
             defer { isCapturingPhoto = false }
             do {
                 let photo = try await camera.capturePhoto()
+                PhotoModeStore.set(mode, for: photo.id)
                 withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }
                 if opensRetouchAfterCapture, !showSettings, scenePhase == .active { showGallery = true }
             } catch {
@@ -582,9 +755,21 @@ struct CameraView: View {
         }
     }
 
-    private func lockSilhouette()   { silhouette?.isLocked = true }
-    private func unlockSilhouette() { silhouette?.isLocked = false; isMatch = false }
+    private func lockSilhouette()   { withAnimation(.easeInOut(duration: 0.25)) { silhouette?.isLocked = true } }
+    private func unlockSilhouette() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            silhouette?.isLocked = false
+            isMatch = false
+        }
+    }
     private func changePose(_ pose: PoseType) { silhouette?.pose = pose }
+}
+
+/// 一次风景模式下的自动切镜，保留切换前焦段用于一键撤销。
+private struct AutoLensSwitch: Equatable {
+    let previous: CameraLens
+    let target: CameraLens
+    let reason: String?
 }
 
 @MainActor

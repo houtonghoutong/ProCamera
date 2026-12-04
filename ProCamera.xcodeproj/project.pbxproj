@@ -23,6 +23,9 @@
 		9C2073CC22C5D359478C4E5D /* ProCameraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C13D2F4EBD26F4706E947ED9 /* ProCameraApp.swift */; };
 		9C46C1AF8FFB5258CC787A94 /* CameraPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6920DB40021AF8B2BDD447C0 /* CameraPreviewView.swift */; };
 		E15287F6184AA4E3E118ECB0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BD1919B27BE3840E1E68D2D /* ContentView.swift */; };
+		5A1E0C7D3B2F4E8A9C6D1F01 /* ShootingMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E0C7D3B2F4E8A9C6D1F02 /* ShootingMode.swift */; };
+		5A1E0C7D3B2F4E8A9C6D1F03 /* RetouchMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E0C7D3B2F4E8A9C6D1F04 /* RetouchMemory.swift */; };
+		5A1E0C7D3B2F4E8A9C6D1F05 /* LandscapeGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E0C7D3B2F4E8A9C6D1F06 /* LandscapeGuide.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -46,6 +49,9 @@
 		B3A8E9922459DE298D472210 /* CameraView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraView.swift; sourceTree = "<group>"; };
 		B9CD8F648BE4BF53B906163F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		C13D2F4EBD26F4706E947ED9 /* ProCameraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProCameraApp.swift; sourceTree = "<group>"; };
+		5A1E0C7D3B2F4E8A9C6D1F02 /* ShootingMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShootingMode.swift; sourceTree = "<group>"; };
+		5A1E0C7D3B2F4E8A9C6D1F04 /* RetouchMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetouchMemory.swift; sourceTree = "<group>"; };
+		5A1E0C7D3B2F4E8A9C6D1F06 /* LandscapeGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LandscapeGuide.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +93,7 @@
 			children = (
 				290A1C55C6A34416BEC79232 /* RetouchEngine.swift */,
 				C6316EC5B19D4E76BB5382F0 /* RetouchSession.swift */,
+				5A1E0C7D3B2F4E8A9C6D1F04 /* RetouchMemory.swift */,
 			);
 			path = Retouch;
 			sourceTree = "<group>";
@@ -99,6 +106,7 @@
 				B3A8E9922459DE298D472210 /* CameraView.swift */,
 				15A9C4E0E4984A829DD41FF3 /* PhotoGalleryView.swift */,
 				0BF78DB300A7CA639224D5B1 /* DiagnosticsPanel.swift */,
+				5A1E0C7D3B2F4E8A9C6D1F02 /* ShootingMode.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -119,6 +127,7 @@
 				2DE086B8D676DEEA0D0405AA /* SilhouetteModels.swift */,
 				7F51B3C4F412352393FB3A87 /* SilhouetteOverlayView.swift */,
 				7E9703D3701AC3F42FEEABB6 /* VisionTracker.swift */,
+				5A1E0C7D3B2F4E8A9C6D1F06 /* LandscapeGuide.swift */,
 			);
 			path = Silhouette;
 			sourceTree = "<group>";
@@ -244,6 +253,9 @@
 				6256F1069DBFBE81DE51CFDF /* URLBuilder.swift in Sources */,
 				452872A74D8920FA0BC434B6 /* SettingsView.swift in Sources */,
 				05A330EF0415EF3E4EC91D97 /* DiagnosticsPanel.swift in Sources */,
+				5A1E0C7D3B2F4E8A9C6D1F05 /* LandscapeGuide.swift in Sources */,
+				5A1E0C7D3B2F4E8A9C6D1F03 /* RetouchMemory.swift in Sources */,
+				5A1E0C7D3B2F4E8A9C6D1F01 /* ShootingMode.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -375,7 +387,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ProCamera/Resources/ProCamera.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ProCamera/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -383,7 +395,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.4.1;
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -400,7 +412,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ProCamera/Resources/ProCamera.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 7;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ProCamera/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -408,7 +420,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.4.1;
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;

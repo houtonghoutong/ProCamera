@@ -32,6 +32,11 @@ struct SettingsView: View {
     @State private var useMock   = APIConfig.useMock
     @State private var saved     = false
     @State private var testState: APITestState = .idle
+    @State private var confirmClearMemory = false
+
+    @AppStorage(AestheticProfile.portraitKey) private var portraitPreference = AestheticProfile.defaultPortrait
+    @AppStorage(AestheticProfile.landscapeKey) private var landscapePreference = AestheticProfile.defaultLandscape
+    @ObservedObject private var memory = RetouchMemoryStore.shared
 
     var body: some View {
         NavigationView {
@@ -106,6 +111,36 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    preferenceEditor(title: "人像审美偏好", text: $portraitPreference,
+                                     defaultText: AestheticProfile.defaultPortrait)
+                    preferenceEditor(title: "风景/静物审美偏好", text: $landscapePreference,
+                                     defaultText: AestheticProfile.defaultLandscape)
+                } header: {
+                    Text("分场景审美档案")
+                } footer: {
+                    Text("用大白话描述你喜欢的成片效果。「AI 智能调参」会按照片的场景模式带上对应偏好。修改后自动保存。")
+                }
+
+                Section {
+                    LabeledContent("已记录") {
+                        Text("\(memory.records.count) / \(RetouchMemoryStore.capacity) 条")
+                            .monospacedDigit()
+                    }
+                    if !memory.records.isEmpty {
+                        LabeledContent("人像 / 风景") {
+                            Text("\(memory.count(for: .portrait)) / \(memory.count(for: .landscape))")
+                                .monospacedDigit()
+                        }
+                    }
+                    Button("清空修图记忆", role: .destructive) { confirmClearMemory = true }
+                        .disabled(memory.records.isEmpty)
+                } header: {
+                    Text("修图记忆")
+                } footer: {
+                    Text("每次「保存精修图」都会在本机记下这张成片的参数（最多 30 条）。AI 调参时会参考同场景最近 3 条，只作为审美倾向，不会照搬。")
+                }
+
+                Section {
                     Button(action: saveConfig) {
                         Label("保存", systemImage: "checkmark.circle")
                     }
@@ -115,12 +150,38 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .confirmationDialog("清空全部修图记忆？", isPresented: $confirmClearMemory, titleVisibility: .visible) {
+                Button("清空 \(memory.records.count) 条记忆", role: .destructive) { memory.clear() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("清空后 AI 调参将不再参考你以往保存的成片参数，审美偏好文本不受影响。此操作无法撤销。")
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
         }
+    }
+
+    // MARK: - Aesthetic profile editor
+
+    private func preferenceEditor(title: String, text: Binding<String>, defaultText: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(.subheadline.weight(.semibold))
+                Spacer()
+                if text.wrappedValue != defaultText {
+                    Button("恢复示例") { text.wrappedValue = defaultText }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                }
+            }
+            TextField(defaultText, text: text, axis: .vertical)
+                .lineLimit(3...6)
+                .font(.callout)
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - Save

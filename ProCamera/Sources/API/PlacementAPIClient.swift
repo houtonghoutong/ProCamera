@@ -111,22 +111,121 @@ final class PlacementAPIClient {
         return try decodeResponse(PlacementResponse.self, from: content)
     }
 
-    func requestRetouchTuning(jpeg: Data) async throws -> RetouchTuning {
+    // MARK: - AI 风景取景
+    // 复用同一视觉模型（enable_thinking: false，预览图 ≤768px），推荐焦段严格限定在白名单内。
+    func requestLandscape(image: UIImage, currentLens: String, availableLenses: [String]) async throws -> LandscapeResponse {
+        let candidates = LandscapeLens.whitelist.filter { availableLenses.isEmpty || availableLenses.contains($0) }
+        if APIConfig.useMock || APIConfig.apiKey.isEmpty {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return mockLandscape(currentLens: currentLens, candidates: candidates)
+        }
+
+        guard let imageData = image.jpegData(compressionQuality: 0.6) else {
+            throw PlacementAPIError.imageEncodingFailed
+        }
+        let lensList = candidates.map { "\"\($0)\"" }.joined(separator: ", ")
+        let prompt = """
+        你是一位专业风光摄影师。当前使用的焦段是 \(currentLens)。请分析这张取景画面，判断最适合的焦段与构图方式。
+        严格以 JSON 格式返回，不要包含任何其他文字：
+        {
+          "recommended_lens": "0.5x" | "1x" | "2x" | "5x",
+          "composition_grid": "thirds" | "center" | "diagonal" | "none",
+          "move_tip": "不超过15字的机位或角度调整建议",
+          "reason": "不超过15字的焦段与构图理由"
+        }
+        recommended_lens 只能从 [\(lensList)] 中选择，严禁发明其他倍率；广阔场景、强前景用 0.5x，
+        压缩远景层次、提取局部用 2x 或 5x。如果当前焦段已经合适，就原样返回 \(currentLens)。
+        composition_grid：地平线或主体适合三分法用 thirds，对称或居中主体用 center，有明显斜线引导用 diagonal，否则 none。
+        """
+        let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 200)
+        return try decodeResponse(LandscapeResponse.self, from: content)
+    }
+
+    /// 本地 Mock：模拟一次切镜，便于离线体验自动切镜与撤销。
+    private func mockLandscape(currentLens: String, candidates: [String]) -> LandscapeResponse {
+        let lens: String?
+        let reason: String
+        if currentLens != "5x", candidates.contains("5x") {
+            lens = "5x"; reason = "压缩远山层次（Mock）"
+        } else if currentLens != "0.5x", candidates.contains("0.5x") {
+            lens = "0.5x"; reason = "收纳更多前景（Mock）"
+        } else {
+            lens = candidates.first { $0 != currentLens } ?? currentLens
+            reason = "换个视角试试（Mock）"
+        }
+        return LandscapeResponse(recommendedLens: lens, compositionGrid: .thirds,
+                                 moveTip: "压低机位，地平线放下三分线", reason: reason)
+    }
+
+    // MARK: - AI 智能调参（带个性化审美上下文）
+    func requestRetouchTuning(jpeg: Data, context: RetouchAIContext) async throws -> RetouchTuning {
         if APIConfig.useMock {
-            let fixture = #"{"style":"natural","exposure":0.06,"subject_ev":0.25,"background_ev":-0.08,"warmth":2,"contrast":1,"reason":"本地模拟调参"}"#
-            return try decodeResponse(RetouchTuning.self, from: fixture)
+            return try decodeResponse(RetouchTuning.self, from: mockTuning(context: context))
         }
         guard !APIConfig.apiKey.isEmpty else { throw PlacementAPIError.networkError("请先在设置中填写 API Key。") }
-        let prompt = """
+        var prompt = """
         你是摄影调色顾问。分析照片光线和气氛，只返回用于本地处理的 JSON 参数。
         保护肤色和高光，只建议曝光与调色，不改变五官、人物形态或画面内容。
         JSON 字段：style（natural、film 或 cinematic），exposure（-0.5 至 0.5 EV），
         subject_ev（0 至 0.6 EV），background_ev（-0.5 至 0.2 EV），warmth（-15 至 15 的调色值），
-        contrast（-10 至 15 的对比度值），reason（15 字以内简体中文）。所有数值必须为 JSON 数字。
+        contrast（-10 至 15 的对比度值），reason（15 字以内简体中文的修图思路）。所有数值必须为 JSON 数字。
         曝光参数为全局及局部偏移；建议轻微调节，日光不要无故变暖。无人物时 subject_ev 返回 0。
         """
+        prompt += "\n\n【场景模式】\(context.mode.promptName)。"
+        switch context.mode {
+        case .portrait:
+            prompt += "以人物为主体，优先保证肤色干净、面部亮度合适，subject_ev 与 background_ev 用于区分人物与背景。"
+        case .landscape:
+            prompt += "以风景/静物为主体，重点调整全局曝光、对比度与色温；画面中没有明确人物主体时 subject_ev 返回 0。"
+        }
+        if let preference = context.preference {
+            prompt += "\n\n【用户的\(context.mode.promptName)审美偏好】\(preference)\n请在不违背当前画面真实光线的前提下尽量贴合这份偏好。"
+        }
+        if !context.history.isEmpty {
+            let lines = context.history.enumerated().map { "\($0.offset + 1). \($0.element.promptJSON)" }
+            prompt += """
+
+
+            【用户近期保存的同类成片参数（最新在前）】
+            \(lines.joined(separator: "\n"))
+            这些只代表用户的审美倾向，拍摄时的光线与当前照片不同。必须结合当前画面实际的明暗、反差与色温动态换算，不可照搬数值。
+            """
+        }
         let content = try await imageResponse(jpeg: jpeg, prompt: prompt, maxTokens: 220)
         return try decodeResponse(RetouchTuning.self, from: content)
+    }
+
+    /// 本地 Mock：按场景给出不同参数，并向记忆库里的历史倾向靠拢一半，方便离线验证"越用越懂你"。
+    private func mockTuning(context: RetouchAIContext) -> String {
+        var values: [String: Double]
+        var style: String
+        switch context.mode {
+        case .portrait:
+            style = "natural"
+            values = ["exposure": 0.06, "subject_ev": 0.25, "background_ev": -0.08, "warmth": 2, "contrast": 1]
+        case .landscape:
+            style = "natural"
+            values = ["exposure": 0.0, "subject_ev": 0, "background_ev": -0.05, "warmth": -2, "contrast": 6]
+        }
+        if !context.history.isEmpty {
+            let count = Double(context.history.count)
+            func average(_ value: (RetouchMemoryRecord) -> Double) -> Double {
+                context.history.map(value).reduce(0, +) / count
+            }
+            let history: [String: Double] = [
+                "exposure": average(\.exposure), "subject_ev": average(\.subjectEV),
+                "background_ev": average(\.backgroundEV), "warmth": average(\.warmth), "contrast": average(\.contrast)
+            ]
+            for (key, value) in history { values[key] = ((values[key] ?? 0) + value) / 2 }
+            if let latest = context.history.first?.style, ["natural", "film", "cinematic"].contains(latest) {
+                style = latest
+            }
+        }
+        let reason = context.history.isEmpty ? "本地模拟调参" : "模拟·参考\(context.history.count)条记忆"
+        func number(_ key: String) -> String { String(format: "%.3f", values[key] ?? 0) }
+        return "{\"style\":\"\(style)\",\"exposure\":\(number("exposure")),\"subject_ev\":\(number("subject_ev")),"
+            + "\"background_ev\":\(number("background_ev")),\"warmth\":\(number("warmth")),"
+            + "\"contrast\":\(number("contrast")),\"reason\":\"\(reason)\"}"
     }
 
     private func imageResponse(jpeg: Data, prompt: String, maxTokens: Int) async throws -> String {

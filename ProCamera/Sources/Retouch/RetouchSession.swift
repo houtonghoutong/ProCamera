@@ -45,6 +45,10 @@ final class RetouchSession: ObservableObject {
     @Published private(set) var isSaving = false
     @Published private(set) var message: String?
     @Published private(set) var savedFile: TemporaryPhotoFile?
+    /// 当前照片的场景模式：优先使用拍摄时记录的标签，否则按是否识别到人物推断，可在精修页手动切换。
+    @Published private(set) var mode: ShootingMode = .portrait
+    /// 最近一次 AI 调参实际参考了哪些个性化信息，用于界面说明。
+    @Published private(set) var aiContextSummary: String?
 
     private let engine = RetouchEngine()
     private var source: TemporaryPhotoFile?
@@ -54,6 +58,7 @@ final class RetouchSession: ObservableObject {
     private var renderTask: Task<Void, Never>?
     private var aiTask: Task<Void, Never>?
     private var aiRequestID: UUID?
+    private var modeIsKnown = false
 
     var canEdit: Bool { prepared != nil && !isSaving }
     var canSave: Bool { canEdit && recipe.hasEffect }
@@ -77,6 +82,10 @@ final class RetouchSession: ObservableObject {
         edited = nil
         savedFile = nil
         message = nil
+        aiContextSummary = nil
+        let storedMode = requestedID.flatMap(PhotoModeStore.mode(for:))
+        mode = storedMode ?? .portrait
+        modeIsKnown = storedMode != nil
         isPreparing = asset != nil
         guard let asset else {
             if requestedID != nil { message = RetouchError.originalUnavailable.localizedDescription }
@@ -91,6 +100,8 @@ final class RetouchSession: ObservableObject {
             guard generation == loadID, !Task.isCancelled else { return }
             source = file
             prepared = preview
+            // 没有拍摄标签的历史照片：识别到人物按人像处理，否则按风景/静物处理。
+            if !modeIsKnown { mode = preview.mask != nil ? .portrait : .landscape }
             original = UIImage(cgImage: preview.original)
             queuePreview()
         } catch is CancellationError {
@@ -128,8 +139,19 @@ final class RetouchSession: ObservableObject {
         queuePreview()
     }
 
+    /// 手动切换人像 / 风景标签，并记住该照片的选择，方便对历史照片生效。
+    func setMode(_ newMode: ShootingMode) {
+        modeIsKnown = true
+        guard mode != newMode else { return }
+        mode = newMode
+        if let assetID { PhotoModeStore.set(newMode, for: assetID) }
+    }
+
     func requestAI() {
         guard canEdit, let prepared, aiTask == nil else { return }
+        let context = RetouchAIContext(mode: mode,
+                                       preference: AestheticProfile.text(for: mode),
+                                       history: RetouchMemoryStore.shared.recent(for: mode, limit: 3))
         let requestID = UUID()
         aiRequestID = requestID
         isTuning = true
@@ -140,8 +162,9 @@ final class RetouchSession: ObservableObject {
             }
             do {
                 let jpeg = try await engine.aiJPEG(prepared)
-                let tuning = try await PlacementAPIClient.shared.requestRetouchTuning(jpeg: jpeg)
+                let tuning = try await PlacementAPIClient.shared.requestRetouchTuning(jpeg: jpeg, context: context)
                 guard let self, self.aiRequestID == requestID, !Task.isCancelled else { return }
+                self.aiContextSummary = context.summary
                 self.recipe = RetouchRecipe(style: tuning.style, strength: self.recipe.strength, tuning: tuning)
                 self.edited = nil
                 self.savedFile = nil
@@ -169,9 +192,29 @@ final class RetouchSession: ObservableObject {
                 PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file.url, options: options)
             }
             savedFile = file
+            remember(recipe: recipe, prepared: prepared)
         } catch {
             message = "保存精修图失败：\(error.localizedDescription)"
         }
+    }
+
+    /// 保存即学习：把这张成片实际生效的参数记入本地记忆库。
+    private func remember(recipe: RetouchRecipe, prepared: RetouchPreview) {
+        let tuning = recipe.tuning
+        let hasMask = prepared.mask != nil
+        // 未使用 AI 调参时，记录引擎按预设实际采用的数值。
+        let subjectEV = tuning?.subjectEV ?? (hasMask ? prepared.lighting?.subjectLift ?? 0 : 0)
+        let backgroundEV = tuning?.backgroundEV ?? (hasMask && recipe.style == .cinematic ? -0.15 : 0)
+        RetouchMemoryStore.shared.append(RetouchMemoryRecord(
+            mode: mode,
+            style: recipe.style.rawValue,
+            exposure: tuning?.exposure ?? 0,
+            subjectEV: subjectEV,
+            backgroundEV: backgroundEV,
+            warmth: tuning?.warmth ?? 0,
+            contrast: tuning?.contrast ?? 0,
+            intensity: (recipe.strength * 100).rounded() / 100,
+            timestamp: Date().timeIntervalSince1970))
     }
 
     func stopPreviewWork() {
