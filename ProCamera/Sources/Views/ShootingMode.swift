@@ -21,7 +21,7 @@ enum ShootingMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// 记录每张照片按下快门时的拍摄模式（照片 localIdentifier → 模式）。
+/// 记录每张照片按下快门时的拍摄模式和焦段（照片 localIdentifier → 模式、焦段）。
 /// 只保存在本机 UserDefaults，最多保留最近 500 条。
 enum PhotoModeStore {
     private static let key = "photo_shooting_modes_v1"
@@ -30,15 +30,25 @@ enum PhotoModeStore {
     private struct Entry: Codable {
         let id: String
         let mode: ShootingMode
+        /// 拍摄时的焦段标签（如「1×」）。V0.6 及更早的记录没有这一项。
+        var lens: String?
     }
 
     static func mode(for assetID: String) -> ShootingMode? {
         load().last { $0.id == assetID }?.mode
     }
 
-    static func set(_ mode: ShootingMode, for assetID: String) {
-        var entries = load().filter { $0.id != assetID }
-        entries.append(Entry(id: assetID, mode: mode))
+    /// 拍摄时的焦段标签，没有记录时返回 nil（回看页只显示格式）。
+    static func lens(for assetID: String) -> String? {
+        load().last { $0.id == assetID }?.lens
+    }
+
+    static func set(_ mode: ShootingMode, for assetID: String, lens: String? = nil) {
+        let stored = load()
+        // 手动切换场景时不传焦段，沿用这条记录里已有的值。
+        let previousLens = stored.last { $0.id == assetID }?.lens
+        var entries = stored.filter { $0.id != assetID }
+        entries.append(Entry(id: assetID, mode: mode, lens: lens ?? previousLens))
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)

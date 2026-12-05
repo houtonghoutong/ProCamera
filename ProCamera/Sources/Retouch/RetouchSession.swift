@@ -1,6 +1,7 @@
 import Photos
 import SwiftUI
 import UniformTypeIdentifiers
+import os
 
 /// Keeps an original or exported file alive while preview, export, or share is using it.
 final class TemporaryPhotoFile: Identifiable, Sendable {
@@ -36,15 +37,23 @@ final class TemporaryPhotoFile: Identifiable, Sendable {
 
 @MainActor
 final class RetouchSession: ObservableObject {
+    /// 撤销栈里的一份完整状态：基础风格、强度、全部微调参数，以及哪些参数被动过。
+    struct Snapshot: Equatable {
+        var recipe: RetouchRecipe
+        var touched: Set<RetouchParameter>
+    }
+
+    /// 最多可撤销的步数。
+    static let undoLimit = 20
+
     @Published private(set) var assetID: String?
-    @Published private(set) var recipe = RetouchRecipe()
+    @Published private(set) var recipe = RetouchRecipe.original
     @Published private(set) var original: UIImage?
     @Published private(set) var edited: UIImage?
     @Published private(set) var isPreparing = false
     @Published private(set) var isTuning = false
     @Published private(set) var isSaving = false
     @Published private(set) var message: String?
-    @Published private(set) var savedFile: TemporaryPhotoFile?
     /// 当前照片的场景模式：优先使用拍摄时记录的标签，否则按是否识别到人物推断，可在精修页手动切换。
     @Published private(set) var mode: ShootingMode = .portrait
     /// 最近一次 AI 调参实际参考了哪些个性化信息，用于界面说明。
@@ -53,6 +62,9 @@ final class RetouchSession: ObservableObject {
     @Published private(set) var touched: Set<RetouchParameter> = []
     /// 照片源是否为 ProRAW（DNG），决定是否解锁 RAW 专属参数。
     @Published private(set) var isRAW = false
+    /// 撤销 / 重做栈：每一步都是一份完整快照，最新的在末尾。
+    @Published private(set) var undoStack: [Snapshot] = []
+    @Published private(set) var redoStack: [Snapshot] = []
 
     private let engine = RetouchEngine()
     private var source: TemporaryPhotoFile?
@@ -63,21 +75,33 @@ final class RetouchSession: ObservableObject {
     private var aiTask: Task<Void, Never>?
     private var aiRequestID: UUID?
     private var modeIsKnown = false
+    /// 刻度尺或强度滑块开始拖动时的状态，松手时才决定要不要入栈。
+    private var editBaseline: Snapshot?
 
-    var canEdit: Bool { prepared != nil && !isSaving }
-    var canSave: Bool { canEdit && recipe.hasEffect }
+    var canEdit: Bool { prepared != nil && !isSaving && !isTuning }
+    /// 画面是否已经偏离原图。只有这个状态下「保存」才可用、点「取消」才需要确认。
+    var hasUnsavedChanges: Bool { recipe.hasEffect }
+    var canSave: Bool { canEdit && hasUnsavedChanges }
+    var canUndo: Bool { canEdit && !undoStack.isEmpty }
+    var canRedo: Bool { canEdit && !redoStack.isEmpty }
     var hasPortrait: Bool { prepared?.mask != nil }
     var sourceFormat: String? { prepared?.sourceFormat }
+    /// 回看页顶部的格式标签：ProRAW 统一显示 RAW，其余显示实际格式。
+    var formatLabel: String? { isRAW ? "RAW" : prepared?.sourceFormat }
     var previewLongEdge: Int? { prepared.map { max($0.original.width, $0.original.height) } }
     var adjustments: RetouchAdjustments { recipe.adjustments }
 
+    private var snapshot: Snapshot { Snapshot(recipe: recipe, touched: touched) }
+
     /// 当前照片可用的微调参数：通用参数 + 识别到人像时的人像局部 + ProRAW 的 RAW 专属。
     var availableParameters: [RetouchParameter] {
-        RetouchParameter.allCases.filter { parameter in
-            if parameter.requiresPortrait { return hasPortrait }
-            if parameter.requiresRAW { return isRAW }
-            return true
-        }
+        RetouchParameter.allCases.filter(isAvailable)
+    }
+
+    func isAvailable(_ parameter: RetouchParameter) -> Bool {
+        if parameter.requiresPortrait { return hasPortrait }
+        if parameter.requiresRAW { return isRAW }
+        return true
     }
 
     func load(assetID requestedID: String?, asset: PHAsset?) async {
@@ -89,13 +113,15 @@ final class RetouchSession: ObservableObject {
         pendingRecipe = nil
         cancelAI()
         assetID = requestedID
-        recipe = RetouchRecipe()
+        recipe = RetouchRecipe.original
         touched = []
+        undoStack = []
+        redoStack = []
+        editBaseline = nil
         source = nil
         prepared = nil
         original = nil
         edited = nil
-        savedFile = nil
         message = nil
         aiContextSummary = nil
         isRAW = false
@@ -129,21 +155,75 @@ final class RetouchSession: ObservableObject {
         }
     }
 
+    // MARK: - 撤销 / 重做
+
+    /// 一步离散操作（换风格、套模板、套配方、归零、重置）之前调用：把当前状态压入撤销栈。
+    private func commit() {
+        flushEdit()
+        push(snapshot)
+    }
+
+    private func push(_ state: Snapshot) {
+        undoStack.append(state)
+        if undoStack.count > Self.undoLimit { undoStack.removeFirst(undoStack.count - Self.undoLimit) }
+        redoStack.removeAll()
+    }
+
+    /// 手势进行中不入栈；松手时数值确实变了才记一步。
+    private func flushEdit() {
+        guard let start = editBaseline else { return }
+        editBaseline = nil
+        if start != snapshot { push(start) }
+    }
+
+    private func restore(_ state: Snapshot) {
+        recipe = state.recipe
+        touched = state.touched
+        edited = nil
+        message = nil
+        queuePreview()
+    }
+
+    /// 开始拖动刻度尺或强度滑块。
+    func beginEditing() {
+        guard canEdit else { return }
+        // 上一次手势如果被打断、没有收到结束回调，先把它的结果记下来。
+        flushEdit()
+        editBaseline = snapshot
+    }
+
+    /// 松开刻度尺或强度滑块。
+    func endEditing() { flushEdit() }
+
+    func undo() {
+        guard canEdit, let previous = undoStack.popLast() else { return }
+        redoStack.append(snapshot)
+        restore(previous)
+    }
+
+    func redo() {
+        guard canEdit, let next = redoStack.popLast() else { return }
+        undoStack.append(snapshot)
+        restore(next)
+    }
+
+    // MARK: - 调整
+
     /// 切换基础风格。微调参数叠加在风格之上，切换风格时保留。
     func select(_ style: RetouchStyle) {
-        guard !isSaving, recipe.style != style else { return }
-        cancelAI()
+        guard canEdit, recipe.style != style else { return }
+        commit()
         recipe.style = style
         edited = nil
-        savedFile = nil
         message = nil
         queuePreview()
     }
 
     func setStrength(_ strength: Double) {
-        guard canEdit, recipe.strength != strength else { return }
-        recipe.strength = min(1, max(0, strength))
-        savedFile = nil
+        guard canEdit else { return }
+        let clamped = min(1, max(0, strength))
+        guard recipe.strength != clamped else { return }
+        recipe.strength = clamped
         queuePreview()
     }
 
@@ -152,38 +232,94 @@ final class RetouchSession: ObservableObject {
         guard canEdit else { return }
         let clamped = parameter.clamped(value)
         guard recipe.adjustments[parameter] != clamped else { return }
-        recipe.adjustments[parameter] = clamped
-        if clamped == 0 { touched.remove(parameter) } else { touched.insert(parameter) }
-        savedFile = nil
+        write(parameter, clamped)
+    }
+
+    /// 辅助功能里的逐格调整：每一步都单独入栈。
+    func nudge(_ parameter: RetouchParameter, by delta: Double) {
+        guard canEdit else { return }
+        let value = parameter.clamped(recipe.adjustments[parameter] + delta)
+        guard value != recipe.adjustments[parameter] else { return }
+        commit()
+        write(parameter, value)
+    }
+
+    private func write(_ parameter: RetouchParameter, _ value: Double) {
+        recipe.adjustments[parameter] = value
+        if value == 0 { touched.remove(parameter) } else { touched.insert(parameter) }
         queuePreview()
     }
 
     /// 双击参数图标：单项归零。
     func resetAdjustment(_ parameter: RetouchParameter) {
         guard canEdit, recipe.adjustments[parameter] != 0 else { return }
-        recipe.adjustments[parameter] = 0
-        touched.remove(parameter)
-        savedFile = nil
-        queuePreview()
+        commit()
+        write(parameter, 0)
     }
 
     /// 清空全部微调，保留当前风格。
     func resetAdjustments() {
         guard canEdit, !recipe.adjustments.isNeutral else { return }
+        commit()
         recipe.adjustments.reset()
         recipe.aiReason = nil
         touched = []
-        savedFile = nil
         queuePreview()
     }
 
-    func resetToDefaults() {
-        guard canEdit else { return }
+    /// 重置：一键恢复原图。这一步可以撤销。
+    func resetToOriginal() {
+        guard canEdit, recipe != RetouchRecipe.original || !touched.isEmpty else { return }
+        commit()
+        restore(Snapshot(recipe: RetouchRecipe.original, touched: []))
+    }
+
+    /// 放弃本次修改：回到原图，并清空撤销栈。
+    func discardChanges() {
         cancelAI()
-        recipe = RetouchRecipe()
-        touched = []
+        editBaseline = nil
+        restore(Snapshot(recipe: RetouchRecipe.original, touched: []))
+        undoStack = []
+        redoStack = []
+    }
+
+    /// 点快捷模板：在当前数值上叠加模板的增量。返回改动最大的参数，方便把刻度尺定位过去。
+    @discardableResult
+    func apply(_ template: RetouchTemplate) -> RetouchParameter? {
+        guard canEdit else { return nil }
+        var next = recipe.adjustments
+        var changed: [RetouchParameter: Double] = [:]
+        for (parameter, delta) in template.adjustments where isAvailable(parameter) {
+            let value = parameter.clamped(next[parameter] + delta)
+            guard value != next[parameter] else { continue }
+            next[parameter] = value
+            changed[parameter] = value
+        }
+        guard !changed.isEmpty else { return nil }
+        commit()
+        recipe.adjustments = next
+        for (parameter, value) in changed {
+            if value == 0 { touched.remove(parameter) } else { touched.insert(parameter) }
+        }
+        queuePreview()
+        return changed.max { abs($0.value) < abs($1.value) }?.key
+    }
+
+    /// 套用一条历史配方：基础风格、强度和全部参数一起落到当前照片上，不适用的参数自动跳过。
+    func apply(_ record: RetouchMemoryRecord) {
+        guard canEdit else { return }
+        var adjustments = RetouchAdjustments()
+        for (key, value) in record.adjustments {
+            guard let parameter = RetouchParameter(rawValue: key), isAvailable(parameter) else { continue }
+            adjustments[parameter] = value
+        }
+        let next = RetouchRecipe(style: RetouchStyle(rawValue: record.style) ?? .original,
+                                 strength: record.intensity, adjustments: adjustments)
+        guard next != recipe else { return }
+        commit()
+        recipe = next
+        touched = Set(adjustments.nonZero.keys)
         edited = nil
-        savedFile = nil
         message = nil
         queuePreview()
     }
@@ -226,12 +362,12 @@ final class RetouchSession: ObservableObject {
                         adjustments[parameter] = 0
                     }
                 }
+                self.commit()
                 self.recipe.style = tuning.style
                 self.recipe.adjustments = adjustments
                 self.recipe.aiReason = tuning.reason
                 self.touched = Set(adjustments.nonZero.keys)
                 self.edited = nil
-                self.savedFile = nil
                 self.queuePreview()
             } catch {
                 guard let self, self.aiRequestID == requestID, !Task.isCancelled else { return }
@@ -240,8 +376,10 @@ final class RetouchSession: ObservableObject {
         }
     }
 
-    func save() async {
-        guard canSave, let source, let prepared else { return }
+    /// 只有这里会导出满血分辨率新图并写入记忆库。成功时返回新照片在相册里的标识。
+    @discardableResult
+    func save() async -> String? {
+        guard canSave, let source, let prepared else { return nil }
         cancelAI()
         let recipe = recipe
         isSaving = true
@@ -250,15 +388,23 @@ final class RetouchSession: ObservableObject {
         do {
             let file = try TemporaryPhotoFile(filename: "ProCamera-精修.heic")
             try await engine.export(source: source.url, destination: file.url, prepared: prepared, recipe: recipe)
+            let createdID = OSAllocatedUnfairLock(initialState: Optional<String>.none)
             try await PHPhotoLibrary.shared().performChanges {
+                // 创建请求必须在 performChanges 的闭包里创建，放在外面会触发 Photos 的断言并崩溃。
+                let creation = PHAssetCreationRequest.forAsset()
                 let options = PHAssetResourceCreationOptions()
                 options.uniformTypeIdentifier = UTType.heic.identifier
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file.url, options: options)
+                creation.addResource(with: .photo, fileURL: file.url, options: options)
+                createdID.withLock { $0 = creation.placeholderForCreatedAsset?.localIdentifier }
             }
-            savedFile = file
+            guard let identifier = createdID.withLock({ $0 }) else { throw RetouchError.exportFailed }
             remember(recipe: recipe, isRAW: prepared.isRAW)
+            // 成片沿用原片的场景标签和焦段，回看时显示同样的信息。
+            PhotoModeStore.set(mode, for: identifier, lens: assetID.flatMap(PhotoModeStore.lens(for:)))
+            return identifier
         } catch {
             message = "保存精修图失败：\(error.localizedDescription)"
+            return nil
         }
     }
 

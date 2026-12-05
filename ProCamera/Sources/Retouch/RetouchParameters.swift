@@ -90,6 +90,28 @@ enum RetouchParameter: String, CaseIterable, Codable, CodingKey, Identifiable, S
         }
     }
 
+    /// 选中参数时显示的一句大白话说明。方向以滑块为准：往右为正。
+    var explanation: String {
+        switch self {
+        case .exposure: return "控制画面整体明暗"
+        case .highlights: return "拉低可救回过曝的白天空"
+        case .shadows: return "拉高可提亮背光暗部细节"
+        case .contrast: return "拉高更立体，拉低更柔和"
+        case .blackPoint: return "压实最暗处，消除画面发灰"
+        case .warmth: return "往右偏暖黄，往左偏冷白"
+        case .tint: return "往左偏绿，往右偏粉嫩"
+        case .vibrance: return "温和提色，不易让肤色发黄"
+        case .saturation: return "强力调整全图色彩浓淡"
+        case .sharpness: return "让五官和物体边缘更清晰"
+        case .clarity: return "增强局部质感（人像慎拉过高）"
+        case .vignette: return "压暗四角，把视线聚到画面中心"
+        case .grain: return "加一点胶片颗粒感"
+        case .subjectEV: return "仅提亮人物面部，背景不变"
+        case .backgroundEV: return "压暗杂乱背景，更突出人物"
+        case .luminanceNR, .colorNR, .rawBoost: return "仅 ProRAW 可用，提升暗部纯净度与宽容度"
+        }
+    }
+
     /// 0 为不调整。除降噪、局部动态范围和颗粒只增不减外，其余参数都是双向的。
     var range: ClosedRange<Double> {
         switch self {
@@ -125,6 +147,13 @@ enum RetouchParameter: String, CaseIterable, Codable, CodingKey, Identifiable, S
         if isEV { return String(format: "%+.2f EV", value) }
         let percent = Int((value * 100).rounded())
         return percent == 0 ? "0" : (percent > 0 ? "+\(percent)" : "\(percent)")
+    }
+
+    /// 配方卡片上的紧凑读数：EV 参数去掉末尾多余的 0（+0.20 → +0.2），其余仍是百分比整数。
+    func compactFormatted(_ value: Double) -> String {
+        guard isEV else { return formatted(value) }
+        let text = String(format: "%+.2f", value == 0 ? 0 : value)
+        return text.hasSuffix("0") ? String(text.dropLast()) : text
     }
 }
 

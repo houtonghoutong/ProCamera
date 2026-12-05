@@ -28,6 +28,8 @@
 		5A1E0C7D3B2F4E8A9C6D1F05 /* LandscapeGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E0C7D3B2F4E8A9C6D1F06 /* LandscapeGuide.swift */; };
 		6B0A11C3D4E5F60718293A01 /* RetouchParameters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B0A11C3D4E5F60718293A02 /* RetouchParameters.swift */; };
 		6B0A11C3D4E5F60718293A03 /* FineTunePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B0A11C3D4E5F60718293A04 /* FineTunePanel.swift */; };
+		7C1D20A1B2E3F40516273801 /* RetouchTemplates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1D20A1B2E3F40516273802 /* RetouchTemplates.swift */; };
+		7C1D20A1B2E3F40516273803 /* RecipeLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1D20A1B2E3F40516273804 /* RecipeLibraryView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -56,6 +58,8 @@
 		5A1E0C7D3B2F4E8A9C6D1F06 /* LandscapeGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LandscapeGuide.swift; sourceTree = "<group>"; };
 		6B0A11C3D4E5F60718293A02 /* RetouchParameters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetouchParameters.swift; sourceTree = "<group>"; };
 		6B0A11C3D4E5F60718293A04 /* FineTunePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FineTunePanel.swift; sourceTree = "<group>"; };
+		7C1D20A1B2E3F40516273802 /* RetouchTemplates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetouchTemplates.swift; sourceTree = "<group>"; };
+		7C1D20A1B2E3F40516273804 /* RecipeLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecipeLibraryView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -99,6 +103,7 @@
 				C6316EC5B19D4E76BB5382F0 /* RetouchSession.swift */,
 				5A1E0C7D3B2F4E8A9C6D1F04 /* RetouchMemory.swift */,
 				6B0A11C3D4E5F60718293A02 /* RetouchParameters.swift */,
+				7C1D20A1B2E3F40516273802 /* RetouchTemplates.swift */,
 			);
 			path = Retouch;
 			sourceTree = "<group>";
@@ -113,6 +118,7 @@
 				0BF78DB300A7CA639224D5B1 /* DiagnosticsPanel.swift */,
 				5A1E0C7D3B2F4E8A9C6D1F02 /* ShootingMode.swift */,
 				6B0A11C3D4E5F60718293A04 /* FineTunePanel.swift */,
+				7C1D20A1B2E3F40516273804 /* RecipeLibraryView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -264,6 +270,8 @@
 				5A1E0C7D3B2F4E8A9C6D1F01 /* ShootingMode.swift in Sources */,
 				6B0A11C3D4E5F60718293A01 /* RetouchParameters.swift in Sources */,
 				6B0A11C3D4E5F60718293A03 /* FineTunePanel.swift in Sources */,
+				7C1D20A1B2E3F40516273801 /* RetouchTemplates.swift in Sources */,
+				7C1D20A1B2E3F40516273803 /* RecipeLibraryView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -395,7 +403,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ProCamera/Resources/ProCamera.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ProCamera/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -403,7 +411,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -420,7 +428,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = ProCamera/Resources/ProCamera.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ProCamera/Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -428,7 +436,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = YES;

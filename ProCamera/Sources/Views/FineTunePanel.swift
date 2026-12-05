@@ -11,23 +11,40 @@ enum FineTunePalette {
     }
 }
 
-/// 精修页「微调」工作台：上方是精密刻度尺，下方是带圆弧进度的参数图标滚轮。
+/// 精修页「微调」工作台：最上面是快捷意图模板，然后是选中参数的大白话解释和精密刻度尺，
+/// 最下面是带圆弧进度的参数图标滚轮。
 struct FineTunePanel: View {
     let parameters: [RetouchParameter]
     let adjustments: RetouchAdjustments
     let touched: Set<RetouchParameter>
     let isEnabled: Bool
+    /// 当前场景（人像 / 风景）对应的快捷模板。
+    let templates: [RetouchTemplate]
+    @Binding var selection: RetouchParameter?
+    let onApplyTemplate: (RetouchTemplate) -> Void
     let onChange: (RetouchParameter, Double) -> Void
+    /// 辅助功能逐格调整：每一步单独记入撤销栈。
+    let onNudge: (RetouchParameter, Double) -> Void
+    /// 刻度尺开始 / 结束拖动，用来把一次拖动记成撤销栈里的一步。
+    let onEditingChanged: (Bool) -> Void
     let onReset: (RetouchParameter) -> Void
     let onResetAll: () -> Void
 
-    @State private var selection: RetouchParameter?
+    @State private var templateFeedback = UIImpactFeedbackGenerator(style: .light)
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
+            templateRow
             if let selection, parameters.contains(selection) {
+                Text(selection.explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
                 PrecisionRuler(parameter: selection, value: adjustments[selection], isEnabled: isEnabled,
-                               showResetAll: !adjustments.isNeutral, onResetAll: onResetAll) {
+                               showResetAll: !adjustments.isNeutral, onResetAll: onResetAll,
+                               onEditingChanged: onEditingChanged) {
                     onChange(selection, $0)
                 }
                 // 切换参数时重建刻度尺，避免把上一个参数的手势状态带过来。
@@ -37,14 +54,38 @@ struct FineTunePanel: View {
                 Text("点选下方参数，用刻度尺微调 · 双击图标归零")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(height: 76)
+                    .frame(height: 86)
             }
             ParameterWheel(parameters: parameters, adjustments: adjustments, touched: touched,
                            selection: $selection, isEnabled: isEnabled,
-                           onChange: onChange, onReset: onReset)
+                           onChange: onChange, onNudge: onNudge, onReset: onReset)
         }
         .onChange(of: parameters) { _, available in
             if let selection, !available.contains(selection) { self.selection = nil }
+        }
+    }
+
+    private var templateRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(templates) { template in
+                    Button {
+                        templateFeedback.impactOccurred()
+                        onApplyTemplate(template)
+                    } label: {
+                        Text(template.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(.white.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isEnabled)
+                    .accessibilityHint("把模板的数值叠加到下方参数上，可以继续微调")
+                }
+            }
+            .padding(.horizontal, 16)
         }
     }
 }
@@ -57,6 +98,7 @@ private struct PrecisionRuler: View {
     let isEnabled: Bool
     let showResetAll: Bool
     let onResetAll: () -> Void
+    let onEditingChanged: (Bool) -> Void
     let onChange: (Double) -> Void
 
     @State private var dragStart: Double?
@@ -147,6 +189,7 @@ private struct PrecisionRuler: View {
                     lastTick = Int((value / parameter.step).rounded())
                     tickFeedback.prepare()
                     zeroFeedback.prepare()
+                    onEditingChanged(true)
                 }
                 guard let start = dragStart else { return }
                 let raw = start - Double(gesture.translation.width / pointsPerStep) * parameter.step
@@ -161,7 +204,10 @@ private struct PrecisionRuler: View {
                 }
                 onChange(snapped)
             }
-            .onEnded { _ in dragStart = nil }
+            .onEnded { _ in
+                dragStart = nil
+                onEditingChanged(false)
+            }
     }
 
     /// 量化到刻度。0 点带磁吸：从 0 出发要拖过 2.5 格才能离开，回到 0 附近 1.5 格内直接吸住。
@@ -183,6 +229,7 @@ private struct ParameterWheel: View {
     @Binding var selection: RetouchParameter?
     let isEnabled: Bool
     let onChange: (RetouchParameter, Double) -> Void
+    let onNudge: (RetouchParameter, Double) -> Void
     let onReset: (RetouchParameter) -> Void
 
     @State private var resetFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -262,8 +309,8 @@ private struct ParameterWheel: View {
             guard isEnabled else { return }
             let delta = parameter.step * 5
             switch direction {
-            case .increment: onChange(parameter, parameter.clamped(value + delta))
-            case .decrement: onChange(parameter, parameter.clamped(value - delta))
+            case .increment: onNudge(parameter, delta)
+            case .decrement: onNudge(parameter, -delta)
             @unknown default: break
             }
         }

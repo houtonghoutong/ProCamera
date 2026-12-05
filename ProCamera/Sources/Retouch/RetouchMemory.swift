@@ -25,7 +25,7 @@ enum AestheticProfile {
 }
 
 /// 一条"保存即学习"的成片参数记录：场景、是否 ProRAW、基础风格，以及用户最终保留的全部非零微调参数。
-struct RetouchMemoryRecord: Codable, Equatable, Sendable {
+struct RetouchMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     let mode: ShootingMode
     let isRAW: Bool
     let style: String
@@ -44,12 +44,22 @@ struct RetouchMemoryRecord: Codable, Equatable, Sendable {
         case backgroundEV = "background_ev"
     }
 
+    /// 保存时间戳即记录编号（微秒级，同一时刻保存两条的概率可以忽略）。
+    var id: TimeInterval { timestamp }
+
     init(mode: ShootingMode, isRAW: Bool, style: String,
          adjustments: [RetouchParameter: Double], intensity: Double, timestamp: TimeInterval) {
+        self.init(mode: mode, isRAW: isRAW, style: style,
+                  adjustments: Dictionary(uniqueKeysWithValues: adjustments.map { ($0.key.rawValue, $0.value) }),
+                  intensity: intensity, timestamp: timestamp)
+    }
+
+    init(mode: ShootingMode, isRAW: Bool, style: String,
+         adjustments: [String: Double], intensity: Double, timestamp: TimeInterval) {
         self.mode = mode
         self.isRAW = isRAW
         self.style = style
-        self.adjustments = Dictionary(uniqueKeysWithValues: adjustments.map { ($0.key.rawValue, $0.value) })
+        self.adjustments = adjustments
         self.intensity = intensity
         self.timestamp = timestamp
     }
@@ -91,6 +101,40 @@ struct RetouchMemoryRecord: Codable, Equatable, Sendable {
         try fields.encode(timestamp, forKey: .timestamp)
     }
 
+    /// 基础风格名称，读取不到时按原图处理。
+    var styleTitle: String { RetouchStyle(rawValue: style)?.title ?? RetouchStyle.original.title }
+
+    /// 保存时间，例如「12月5日 14:32」。
+    var savedAtText: String {
+        Date(timeIntervalSince1970: timestamp).formatted(.dateTime.month().day().hour().minute())
+    }
+
+    /// 改动最明显的几个参数，按绝对值从大到小。
+    func topAdjustments(limit: Int = 3) -> [(parameter: RetouchParameter, value: Double)] {
+        let ranked = RetouchParameter.allCases.enumerated().compactMap { index, parameter -> (Int, RetouchParameter, Double)? in
+            adjustments[parameter.rawValue].map { (index, parameter, $0) }
+        }
+        return ranked.sorted { abs($0.2) > abs($1.2) || (abs($0.2) == abs($1.2) && $0.0 < $1.0) }
+            .prefix(limit)
+            .map { (parameter: $0.1, value: $0.2) }
+    }
+
+    /// 配方卡片上的参数摘要，例如「曝光+0.2 · 人像提亮+0.4 · 色温-6」。
+    var adjustmentSummary: String {
+        let items = topAdjustments().map { "\($0.parameter.title)\($0.parameter.compactFormatted($0.value))" }
+        return items.isEmpty ? "只用了基础风格" : items.joined(separator: " · ")
+    }
+
+    /// V0.6 的黑点方向与现在相反（正值提亮黑场），迁移旧记录时取反。
+    func flippingBlackPoint() -> RetouchMemoryRecord {
+        let key = RetouchParameter.blackPoint.rawValue
+        guard let value = adjustments[key] else { return self }
+        var migrated = adjustments
+        migrated[key] = -value
+        return RetouchMemoryRecord(mode: mode, isRAW: isRAW, style: style, adjustments: migrated,
+                                   intensity: intensity, timestamp: timestamp)
+    }
+
     /// 发给模型的紧凑 JSON（不含时间戳，保留两位小数）。
     var promptJSON: String {
         func number(_ value: Double) -> String { String(format: "%.2f", value) }
@@ -109,14 +153,21 @@ struct RetouchMemoryRecord: Codable, Equatable, Sendable {
 final class RetouchMemoryStore: ObservableObject {
     static let shared = RetouchMemoryStore()
     static let capacity = 30
-    private static let key = "retouch_memory_v1"
+    private static let key = "retouch_memory_v2"
+    private static let legacyKey = "retouch_memory_v1"
 
     @Published private(set) var records: [RetouchMemoryRecord]
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Self.key),
            let stored = try? JSONDecoder().decode([RetouchMemoryRecord].self, from: data) {
             records = Array(stored.suffix(Self.capacity))
+        } else if let data = defaults.data(forKey: Self.legacyKey),
+                  let stored = try? JSONDecoder().decode([RetouchMemoryRecord].self, from: data) {
+            // V0.6 及更早的记录：黑点方向取反后改存到新键，旧键不再使用。
+            records = Array(stored.suffix(Self.capacity)).map { $0.flippingBlackPoint() }
+            persist()
         } else {
             records = []
         }
@@ -128,9 +179,21 @@ final class RetouchMemoryStore: ObservableObject {
         persist()
     }
 
+    /// 删除单条记录，之后的 AI 调参不再参考它。
+    func remove(_ record: RetouchMemoryRecord) {
+        guard let index = records.lastIndex(where: { $0.timestamp == record.timestamp }) else { return }
+        records.remove(at: index)
+        persist()
+    }
+
     /// 同模式下最近保存的若干条，最新的在前。
     func recent(for mode: ShootingMode, limit: Int = 3) -> [RetouchMemoryRecord] {
         Array(records.reversed().filter { $0.mode == mode }.prefix(limit))
+    }
+
+    /// 「套用上一张」用的记录：优先同场景最近保存的一条，没有则退回全部记录里最近的一条。
+    func latest(for mode: ShootingMode) -> RetouchMemoryRecord? {
+        records.last { $0.mode == mode } ?? records.last
     }
 
     func count(for mode: ShootingMode) -> Int {

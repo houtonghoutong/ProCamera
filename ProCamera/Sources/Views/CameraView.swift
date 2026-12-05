@@ -45,6 +45,8 @@ struct CameraView: View {
     @State private var shutterSequence = 0
     @State private var capturedPhotos: [CapturedPhoto] = []
     @State private var showGallery = false
+    /// 这次打开回看是否直接进精修：点缩略图是纯净看图态，拍完自动打开精修时是精修态。
+    @State private var galleryStartsEditing = false
 
     // Focus overlay
     @State private var focusPoint: CGPoint?
@@ -108,7 +110,7 @@ struct CameraView: View {
                          opensRetouchAfterCapture: $opensRetouchAfterCapture)
         }
         .fullScreenCover(isPresented: $showGallery) {
-            PhotoGalleryView(capturedPhotos: $capturedPhotos)
+            PhotoGalleryView(capturedPhotos: $capturedPhotos, startsEditing: galleryStartsEditing)
         }
     }
 
@@ -305,7 +307,10 @@ struct CameraView: View {
     }
 
     private var galleryButton: some View {
-        Button(action: { showGallery = true }) {
+        Button(action: {
+            galleryStartsEditing = false
+            showGallery = true
+        }) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.14))
                 if let image = capturedPhotos.last?.thumbnail {
@@ -779,9 +784,12 @@ struct CameraView: View {
             defer { isCapturingPhoto = false }
             do {
                 let photo = try await camera.capturePhoto()
-                PhotoModeStore.set(mode, for: photo.id)
+                PhotoModeStore.set(mode, for: photo.id, lens: camera.currentLens?.label)
                 withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }
-                if opensRetouchAfterCapture, !showSettings, scenePhase == .active { showGallery = true }
+                if opensRetouchAfterCapture, !showSettings, scenePhase == .active {
+                    galleryStartsEditing = true
+                    showGallery = true
+                }
             } catch {
                 let details = error as NSError
                 captureError = "拍照失败：\(details.localizedDescription)"

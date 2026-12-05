@@ -26,6 +26,9 @@ struct RetouchRecipe: Equatable, Sendable {
     /// 最近一次 AI 调参给出的思路，界面上显示一行说明。
     var aiReason: String?
 
+    /// 什么都没动的原图状态。
+    static let original = RetouchRecipe(style: .original)
+
     var hasEffect: Bool { (style != .original && strength > 0) || !adjustments.isNeutral }
 }
 
@@ -454,8 +457,9 @@ actor RetouchEngine {
         let contrast = a[.contrast]
         guard shadows != 0 || highlights != 0 || black != 0 || contrast != 0 else { return nil }
         // 五个控制点依次对应黑场、阴影、中灰、高光、白场。
-        let y0 = (black >= 0 ? 0.08 : 0.10) * black - 0.04 * contrast
-        let y1 = 0.25 + (black >= 0 ? 0.05 : 0.07) * black
+        // 黑点往右为正：压低黑场和阴影（压实最暗处）；往左为负：提亮黑场（发灰的褪色感）。
+        let y0 = -(black >= 0 ? 0.08 : 0.10) * black - 0.04 * contrast
+        let y1 = 0.25 - (black >= 0 ? 0.05 : 0.07) * black
             + (shadows >= 0 ? 0.20 : 0.21) * shadows - 0.07 * contrast
         let y2 = 0.5 + 0.05 * shadows
         let y3 = 0.75 + (highlights >= 0 ? 0.20 : 0.32) * highlights + 0.07 * contrast
