@@ -5,12 +5,18 @@ enum LandscapeLens {
     static let whitelist = ["0.5x", "1x", "2x", "5x"]
 }
 
+/// 美食取景使用的焦段白名单：优先 2× 虚化杂乱桌面，不用 0.5× 广角以免食物边缘畸变。
+enum FoodLens {
+    static let whitelist = ["1x", "2x"]
+}
+
 enum CompositionGrid: String, Sendable {
     case thirds, center, diagonal, none
 }
 
-/// `AI 风景取景` 的返回值。所有字段都做了可选容错：缺字段或类型不对时退化为空，不影响其他字段。
+/// `AI 风景取景` / `AI 美食取景` 的返回值。所有字段都做了可选容错：缺字段或类型不对时退化为空，不影响其他字段。
 struct LandscapeResponse: Decodable, Sendable {
+    /// 模型给出的焦段，已规范成 "2x" 这种写法；是否在当前模式的白名单内由调用方判断。
     let recommendedLens: String?
     let compositionGrid: CompositionGrid
     let moveTip: String?
@@ -32,15 +38,14 @@ struct LandscapeResponse: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        // 模型偶尔返回 "5×"、"5X" 或 "5"，统一成白名单写法，非白名单一律丢弃。
-        let lens = (try? values.decode(String.self, forKey: .recommendedLens))
+        // 模型偶尔返回 "5×"、"5X" 或 "5"，统一成白名单写法。
+        recommendedLens = (try? values.decode(String.self, forKey: .recommendedLens))
             .map { raw -> String in
                 var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     .replacingOccurrences(of: "×", with: "x")
                 if !text.hasSuffix("x") { text += "x" }
                 return text
             }
-        recommendedLens = lens.flatMap { LandscapeLens.whitelist.contains($0) ? $0 : nil }
         let grid = (try? values.decode(String.self, forKey: .compositionGrid))?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         compositionGrid = grid.flatMap(CompositionGrid.init(rawValue:)) ?? .none

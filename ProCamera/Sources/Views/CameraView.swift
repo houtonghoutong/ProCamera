@@ -12,20 +12,24 @@ struct CameraView: View {
 
     // Silhouette
     @State private var silhouette: SilhouetteState?
-    /// 全屏双指缩放的实时倍率，松手后归 1。
-    @GestureState private var silhouettePinch: CGFloat = 1
     /// 记录缩放手势的活跃时间，拖拽热区在捏合期间让位。
     @State private var pinchActivity = PinchActivity()
+    /// 缩放剪影时上一次捏合回调的倍率，用来换算这一帧的增量。
+    @State private var silhouettePinchScale: CGFloat = 1
     @State private var isAnalyzing   = false
     @State private var analysisError: String?
     @State private var personBox: CGRect?
+    /// 近景兜底检测到的人脸框（只有人形检测没有结果时才有）。
+    @State private var faceBox: CGRect?
     @State private var isMatch       = false
     @State private var lastAlignmentHaptic: TimeInterval = -.infinity
 
     @State private var recommendedLens: CameraLens?
     @State private var lensSelectionRevision = 0
+    /// 手动双指变焦进行中：焦段栏上方实时显示精确倍率。
+    @State private var isPinchingZoom = false
 
-    // 人像 / 风景双模式
+    // 人像 / 风景 / 美食三模式
     @State private var shootingMode: ShootingMode = .portrait
     @State private var analysisGeneration = 0
     @State private var landscapeGrid: CompositionGrid?
@@ -71,12 +75,13 @@ struct CameraView: View {
             CameraPreviewView(session: camera.session,
                               canAdjustExposure: focusPoint != nil,
                               onTapFocus: showFocusAt,
-                              onExposureDrag: adjustExposure)
+                              onExposureDrag: adjustExposure,
+                              onPinch: handleZoomPinch)
                 .ignoresSafeArea()
             focusOverlay
             if shootingMode == .portrait {
-                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch, liveScale: silhouettePinch,
-                                      pinchActivity: pinchActivity)
+                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch,
+                                      pinchActivity: pinchActivity, onPinch: handleZoomPinch)
                     .ignoresSafeArea()
             } else if let grid = landscapeGrid {
                 CompositionGridOverlay(grid: grid)
@@ -96,9 +101,6 @@ struct CameraView: View {
             }
             .zIndex(3)
         }
-        // 双指缩放绑定在整个取景器上：剪影缩得再小，在屏幕任意位置张开手指都能放大。
-        // 锁定或没有剪影时手势整体让给取景器，不拦截点击对焦。
-        .simultaneousGesture(silhouetteMagnification, including: silhouetteIsEditable ? .all : .subviews)
         .task { await camera.setup() }
         .onChange(of: shootingMode) { _, _ in resetGuidesForModeChange() }
         .onAppear {
@@ -182,6 +184,7 @@ struct CameraView: View {
                         .background(Color.black.opacity(0.5))
                         .clipShape(Circle())
                 }
+                .accessibilityLabel("设置")
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
@@ -216,11 +219,11 @@ struct CameraView: View {
             if let info = autoSwitch {
                 autoSwitchToast(info)
             }
-            if shootingMode == .landscape, landscapeTip != nil || landscapeGrid != nil {
+            if shootingMode != .portrait, landscapeTip != nil || landscapeGrid != nil {
                 landscapeGuideCard
                     .transition(.opacity)
             }
-            if shootingMode == .portrait, let lens = recommendedLens, lens.id != camera.currentLens?.id {
+            if let lens = recommendedLens, lens.id != camera.currentLens?.id {
                 Button(action: { selectLens(lens) }) {
                     Label("建议切至 \(lens.label)", systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold))
@@ -296,6 +299,7 @@ struct CameraView: View {
             }
             .padding(.horizontal, 20)
 
+            zoomReadout
             lensSelector
         }
         .padding(.bottom, 32)
@@ -360,11 +364,10 @@ struct CameraView: View {
 
     private var analysisControls: some View {
         VStack(spacing: 6) {
-            let isPortrait = shootingMode == .portrait
-            Button(action: isPortrait ? findPosition : findLandscape) {
+            Button(action: shootingMode == .portrait ? findPosition : findSceneGuide) {
                 VStack(spacing: 2) {
-                    Image(systemName: isPortrait ? "person.crop.rectangle" : "mountain.2").font(.system(size: 22))
-                    Text(isPortrait ? "找位置" : "AI 风景取景")
+                    Image(systemName: guideIcon).font(.system(size: 22))
+                    Text(guideTitle)
                         .font(.caption2)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -382,6 +385,43 @@ struct CameraView: View {
                 .cornerRadius(4)
         }
         .frame(width: 72)
+    }
+
+    private var guideIcon: String {
+        switch shootingMode {
+        case .portrait: return "person.crop.rectangle"
+        case .landscape: return "mountain.2"
+        case .food: return "fork.knife"
+        }
+    }
+
+    private var guideTitle: String {
+        switch shootingMode {
+        case .portrait: return "找位置"
+        case .landscape: return "AI 风景取景"
+        case .food: return "AI 美食取景"
+        }
+    }
+
+    /// 手动捏合变焦时在焦段栏上方实时显示精确倍率；停在某个焦段上时收起，把位置让给高亮的焦段按钮。
+    /// 位置固定占位，出现和消失都不会让快门和焦段栏上下跳。
+    private var zoomReadout: some View {
+        ZStack {
+            if (isPinchingZoom || camera.currentLens == nil), !camera.availableLenses.isEmpty {
+                let text = CameraManager.zoomLabel(for: camera.zoomFactor)
+                Text(text)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.yellow, in: Capsule())
+                    .accessibilityLabel("当前倍率 \(text)")
+                    .transition(.opacity)
+            }
+        }
+        .frame(height: 24)
+        .animation(.easeInOut(duration: 0.15), value: camera.currentLens?.id)
+        .animation(.easeInOut(duration: 0.15), value: isPinchingZoom)
     }
 
     @ViewBuilder
@@ -486,11 +526,16 @@ struct CameraView: View {
 
     // MARK: - Direction hint
     private func directionHintText() -> String? {
-        guard silhouette?.isLocked == true,
-              let person = personBox,
-              let target = silhouette?.rect,
-              !isMatch else { return nil }
-        return directionHint(person: person, target: target)?.text
+        guard silhouette?.isLocked == true, let target = silhouette?.rect, !isMatch else { return nil }
+        if let person = personBox {
+            return directionHint(person: person, target: target)?.text
+        }
+        // 近景只有人脸时没有身形可比，改为提示把脸移进剪影的头部区域。
+        if let face = faceBox {
+            return SilhouetteAlignment.faceHint(face: face, target: target,
+                                                pose: silhouette?.pose ?? .fullBody)?.text
+        }
+        return nil
     }
 
     // MARK: - Wire video tracker
@@ -501,27 +546,33 @@ struct CameraView: View {
             Task { @MainActor in self.lastSampleBuffer = buffer }
             tracker.processBuffer(buffer)
         }
-        tracker.onDetection = { [self] boxes in
+        tracker.onDetection = { [self] detection in
             guard shootingMode == .portrait, let target = silhouette, target.isLocked else { return }
-            let best = boxes.max { first, second in
+            let best = detection.persons.max { first, second in
                 let a = iou(first, target.rect)
                 let b = iou(second, target.rect)
                 return a == b ? first.width * first.height < second.width * second.height : a < b
             }
             personBox = best
+            // 近景只拍到头肩时人形检测给不出框，改用人脸判断是否落在剪影的头部 / 上半身区域。
+            let face = best == nil ? detection.faces.max { $0.width * $0.height < $1.width * $1.height } : nil
+            faceBox = face
+            let newMatch: Bool
             if let person = best {
-                let score = iou(person, target.rect)
-                let newMatch = SilhouetteAlignment.matches(overlap: score, wasMatching: isMatch)
-                let now = ProcessInfo.processInfo.systemUptime
-                if newMatch && !isMatch && now - lastAlignmentHaptic >= SilhouetteAlignment.hapticCooldown {
-                    lastAlignmentHaptic = now
-                    haptic.impactOccurred()
-                }
-                if newMatch != isMatch {
-                    withAnimation(.easeInOut(duration: 0.35)) { isMatch = newMatch }
-                }
-            } else if isMatch {
-                withAnimation(.easeInOut(duration: 0.35)) { isMatch = false }
+                newMatch = SilhouetteAlignment.matches(overlap: iou(person, target.rect), wasMatching: isMatch)
+            } else if let face {
+                newMatch = SilhouetteAlignment.faceMatches(face: face, target: target.rect,
+                                                          pose: target.pose, wasMatching: isMatch)
+            } else {
+                newMatch = false
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if newMatch && !isMatch && now - lastAlignmentHaptic >= SilhouetteAlignment.hapticCooldown {
+                lastAlignmentHaptic = now
+                haptic.impactOccurred()
+            }
+            if newMatch != isMatch {
+                withAnimation(.easeInOut(duration: 0.35)) { isMatch = newMatch }
             }
         }
     }
@@ -549,7 +600,7 @@ struct CameraView: View {
             do {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 let image = capturePreviewSnapshot()
-                let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.currentLens?.id ?? "1x")
+                let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.nearestLens?.id ?? "1x")
                 // 请求期间切换了拍摄模式，结果作废。
                 guard generation == analysisGeneration else { return }
                 guard result.box.count == 4 else {
@@ -594,18 +645,21 @@ struct CameraView: View {
         focusDismissal?.cancel()
         focusPoint = nil
         exposureDragStart = nil
+        // 一键回弹到物理 / 光学品质焦段，不经过中间的数码变焦。
         camera.switchLens(to: lens)
     }
 
-    // MARK: - AI 风景取景
-    private func findLandscape() {
+    // MARK: - AI 风景取景 / AI 美食取景
+    private func findSceneGuide() {
         guard !isAnalyzing else { return }
         isAnalyzing = true
         analysisError = nil
+        recommendedLens = nil
         dismissAITip()
+        let mode = shootingMode
         let selectionRevision = lensSelectionRevision
         let generation = analysisGeneration
-        let currentID = camera.currentLens?.id ?? "1x"
+        let currentID = camera.nearestLens?.id ?? "1x"
         let available = camera.availableLenses.map(\.id)
 
         Task {
@@ -613,24 +667,30 @@ struct CameraView: View {
             do {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 let image = capturePreviewSnapshot()
-                let result = try await PlacementAPIClient.shared.requestLandscape(
-                    image: image, currentLens: currentID, availableLenses: available)
+                let result = mode == .food
+                    ? try await PlacementAPIClient.shared.requestFood(
+                        image: image, currentLens: currentID, availableLenses: available)
+                    : try await PlacementAPIClient.shared.requestLandscape(
+                        image: image, currentLens: currentID, availableLenses: available)
                 // 请求期间切换了拍摄模式，结果作废。
-                guard generation == analysisGeneration, shootingMode == .landscape else { return }
+                guard generation == analysisGeneration, shootingMode == mode else { return }
 
                 withAnimation(.easeInOut(duration: 0.45)) {
                     landscapeGrid = result.compositionGrid == .none ? nil : result.compositionGrid
                     landscapeTip = result.moveTip
                 }
 
-                // 请求期间用户手动点过焦段时，始终尊重手动选择，不再自动切镜。
+                let target = result.recommendedLens.flatMap { id in
+                    camera.availableLenses.first { $0.id == id }
+                }
+                // 请求期间用户手动点过焦段或捏合变焦时，始终尊重手动选择，不再自动切镜。
+                // 用户停在两档之间时，AI 也只给建议，不替他切镜——AI 绝不主动使用数码变焦。
                 if selectionRevision == lensSelectionRevision,
-                   let id = result.recommendedLens,
-                   let previous = camera.currentLens, id != previous.id,
-                   let target = camera.availableLenses.first(where: { $0.id == id }) {
+                   let target, let previous = camera.currentLens, target.id != previous.id {
                     autoSwitchLens(to: target, from: previous, reason: result.reason)
-                } else if let reason = result.reason {
-                    showAITip(lightTip: nil, reason: reason)
+                } else {
+                    if let target, target.id != camera.currentLens?.id { recommendedLens = target }
+                    if let reason = result.reason { showAITip(lightTip: nil, reason: reason) }
                 }
             } catch {
                 guard generation == analysisGeneration else { return }
@@ -643,7 +703,7 @@ struct CameraView: View {
         focusDismissal?.cancel()
         focusPoint = nil
         exposureDragStart = nil
-        camera.switchLens(to: target)
+        camera.switchLens(to: target)   // 只落在物理焦段上，不会停在数码变焦
         lensSwitchHaptic.impactOccurred()
         autoSwitchGeneration += 1
         let generation = autoSwitchGeneration
@@ -678,6 +738,7 @@ struct CameraView: View {
     private func resetGuidesForModeChange() {
         // 丢弃在途请求的结果，并清掉另一个模式留下的引导。
         analysisGeneration += 1
+        isPinchingZoom = false
         clearSilhouette()
         clearLandscapeGuide()
         dismissAutoSwitch()
@@ -732,6 +793,7 @@ struct CameraView: View {
         silhouette = nil
         isMatch = false
         personBox = nil
+        faceBox = nil
         recommendedLens = nil
         dismissAITip()
     }
@@ -784,7 +846,7 @@ struct CameraView: View {
             defer { isCapturingPhoto = false }
             do {
                 let photo = try await camera.capturePhoto()
-                PhotoModeStore.set(mode, for: photo.id, lens: camera.currentLens?.label)
+                PhotoModeStore.set(mode, for: photo.id, lens: camera.zoomLabel)
                 withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }
                 if opensRetouchAfterCapture, !showSettings, scenePhase == .active {
                     galleryStartsEditing = true
@@ -800,19 +862,37 @@ struct CameraView: View {
     // MARK: - Silhouette editing
     private var silhouetteIsEditable: Bool { shootingMode == .portrait && silhouette?.isLocked == false }
 
-    private var silhouetteMagnification: some Gesture {
-        MagnificationGesture()
-            .updating($silhouettePinch) { value, gestureState, _ in
-                gestureState = value
-                pinchActivity.mark()
-            }
-            .onEnded { scale in
-                pinchActivity.mark()
-                guard var current = silhouette, !current.isLocked else { return }
-                // 不加动画：实时缩放已经跟手，松手时画面大小不变。
-                current.scale(by: scale)
+    /// 全屏双指捏合的统一入口：预览层和剪影热区上的捏合手势都走这里。
+    /// - 剪影未锁定（可编辑）：只缩放剪影，相机不动。
+    /// - 剪影已锁定、没有剪影、风景或美食模式：驱动相机在 0.5× ~ 10× 之间平滑连续变焦。
+    private func handleZoomPinch(_ pinch: CameraPreviewView.ZoomPinch) {
+        pinchActivity.mark()
+        switch pinch {
+        case .began:
+            silhouettePinchScale = 1
+            guard !silhouetteIsEditable else { return }
+            isPinchingZoom = true
+            // 手动变焦优先：之后返回的 AI 建议不再自动切镜。
+            lensSelectionRevision += 1
+            recommendedLens = nil
+            dismissAutoSwitch()
+            camera.beginPinchZoom()
+        case .changed(let scale):
+            if silhouetteIsEditable {
+                guard var current = silhouette, !current.isLocked, scale > 0 else { return }
+                // 不加动画：每一帧直接改状态，缩放跟手；倍率由 scale(by:) 夹在 0.25x ~ 1.8x。
+                current.scale(by: scale / silhouettePinchScale)
+                silhouettePinchScale = scale
                 silhouette = current
+            } else {
+                camera.updatePinchZoom(scale: scale)
             }
+        case .ended:
+            silhouettePinchScale = 1
+            guard isPinchingZoom else { return }
+            isPinchingZoom = false
+            camera.endPinchZoom()
+        }
     }
 
     private func lockSilhouette() {

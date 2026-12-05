@@ -136,7 +136,9 @@ struct PhotoGalleryView: View {
         .onChange(of: retouch.isTuning) { _, tuning in
             // AI 调参完成后切到微调页，让用户直接看到每个滑块停在哪里。
             guard !tuning, retouch.recipe.aiReason != nil else { return }
-            fineTuneSelection = retouch.adjustments.nonZero.max { abs($0.value) < abs($1.value) }?.key
+            fineTuneSelection = retouch.availableParameters
+                .filter { retouch.adjustments[$0] != 0 }
+                .max { abs(retouch.adjustments[$0]) < abs(retouch.adjustments[$1]) }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { retouchTab = .fineTune }
         }
         .alert("放弃本次修图修改？", isPresented: $showDiscardConfirmation) {
@@ -353,8 +355,8 @@ struct PhotoGalleryView: View {
                     HStack(spacing: 5) {
                         Image(systemName: tab.icon)
                         Text(tab.title)
-                        if tab == .fineTune, !retouch.adjustments.isNeutral {
-                            Text("\(retouch.adjustments.nonZero.count)")
+                        if tab == .fineTune, retouch.activeAdjustmentCount > 0 {
+                            Text("\(retouch.activeAdjustmentCount)")
                                 .font(.caption2.bold().monospacedDigit())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
@@ -495,9 +497,10 @@ struct PhotoGalleryView: View {
                 .foregroundStyle(.secondary)
             ShootingModeSwitch(mode: Binding(get: { retouch.mode }, set: retouch.setMode),
                                isEnabled: panelEnabled)
+                .layoutPriority(1)
                 .accessibilityHint("AI 智能调参会按所选场景参考对应的审美偏好和修图记忆")
             Spacer(minLength: 0)
-            Text("AI 按场景参考偏好和记忆")
+            Text("AI 按场景参考偏好")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -538,7 +541,8 @@ struct PhotoGalleryView: View {
     private var lockedParametersHint: String? {
         guard retouchMatchesSelection, retouch.canEdit else { return nil }
         var parts: [String] = []
-        if !retouch.hasPortrait { parts.append("未识别到人像") }
+        if retouch.mode == .food { parts.append("美食模式跳过人像蒙版") }
+        else if !retouch.hasPortrait { parts.append("未识别到人像") }
         if !retouch.isRAW { parts.append("非 ProRAW") }
         guard !parts.isEmpty else { return nil }
         return parts.joined(separator: "、") + "，对应的专属参数未解锁"

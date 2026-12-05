@@ -7,9 +7,14 @@ import ImageIO
 import os
 
 // MARK: - Lens definition
+/// 一个物理 / 光学品质焦段。
 struct CameraLens: Identifiable, Equatable {
     let id: String
     let label: String
+    /// 虚拟多摄设备上的 videoZoomFactor（1× 广角对应 `wideZoom`）。
+    let zoom: CGFloat
+    /// 停在这个焦段上时使用的物理镜头，以及它在上面的 videoZoomFactor。
+    /// 虚拟多摄设备在 1× / 2× 只能出 12MP，物理主摄能出 48MP，所以停在焦段上时一律用物理镜头。
     let deviceType: AVCaptureDevice.DeviceType
     let internalZoom: CGFloat
 }
@@ -60,8 +65,25 @@ final class CameraManager: NSObject, ObservableObject {
     private let videoOutput = AVCaptureVideoDataOutput()
 
     @Published private(set) var availableLenses: [CameraLens] = []
+    /// 当前正好停在某个物理焦段上；手动捏合到两档之间时为 nil。
     @Published private(set) var currentLens: CameraLens?
+    /// 当前倍率，以 1× 广角为基准（0.5× ~ 10×）。
+    @Published private(set) var zoomFactor: CGFloat = 1
     @Published private(set) var diagnostics = DiagnosticInfo()
+
+    /// 拍照时记进照片标签的焦段文字：停在焦段上用焦段名，否则用精确倍率。
+    var zoomLabel: String { currentLens?.label ?? Self.zoomLabel(for: zoomFactor) }
+
+    /// 离当前倍率最近的物理焦段，给 AI 的提示词用（AI 只会推荐物理焦段）。
+    var nearestLens: CameraLens? {
+        availableLenses.min { abs(log($0.zoom / zoomFactor)) < abs(log($1.zoom / zoomFactor)) }
+    }
+
+    /// 精确倍率的显示文字，例如 1.4×、2.6×、10×。
+    static func zoomLabel(for factor: CGFloat) -> String {
+        let rounded = (factor * 10).rounded() / 10
+        return rounded == rounded.rounded() ? "\(Int(rounded))×" : String(format: "%.1f×", rounded)
+    }
 
     @Published private(set) var supportsProRAW = false
     @Published var useProRAW = false
@@ -79,9 +101,19 @@ final class CameraManager: NSObject, ObservableObject {
         var photo: Result<(data: Data, isRaw: Bool), Error>?
     }
 
-    // Owned by sessionQueue. Lens changes wait for the final capture callback.
+    // Owned by sessionQueue. Input and zoom changes wait for the final capture callback.
     private var pendingCapture: PendingCapture?
     private var pendingLens: CameraLens?
+    private var pendingZoom: CGFloat?
+    /// 虚拟多摄设备上 1× 广角对应的 videoZoomFactor。
+    private var wideZoom: CGFloat = 1
+    /// 双指捏合起点的设备倍率。
+    private var pinchBase: CGFloat?
+    private var lensCatalog: [CameraLens] = []
+    /// 连续变焦用的虚拟多摄设备；没有多摄的机型上就是主摄本身。
+    private var virtualDevice: AVCaptureDevice?
+    /// 当前输入对应的物理焦段（输入是虚拟多摄设备时为 nil）。
+    private var attachedLens: CameraLens?
     private let sessionQueue = DispatchQueue(label: "com.procamera.session", qos: .userInitiated)
     private let photoProcessingQueue = DispatchQueue(label: "com.procamera.photo", qos: .userInitiated)
 
@@ -93,11 +125,11 @@ final class CameraManager: NSObject, ObservableObject {
                 defer { cont.resume() }
                 guard !self.session.outputs.contains(self.photoOutput) else { return }
                 do {
-                    let lens = try self.configureSession()
+                    try self.configureSession()
                     self.refreshPhotoOutputFormatsIfNeeded()
                     self.observeSessionErrors()
                     self.session.startRunning()
-                    self.publishConfiguration(for: lens)
+                    self.publishConfiguration()
                 } catch {
                     DispatchQueue.main.async { self.diagnostics.sessionError = error.localizedDescription }
                 }
@@ -105,62 +137,19 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Build lens catalog (sessionQueue)
-    // Returns the lens list directly so configureSession() can use it immediately
-    // without waiting for the @Published availableLenses to propagate to the main thread.
-    @discardableResult
-    private func buildLensCatalog() -> [CameraLens] {
-        let backTypes: [AVCaptureDevice.DeviceType] = [
-            .builtInUltraWideCamera,
-            .builtInWideAngleCamera,
-            .builtInTelephotoCamera
-        ]
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: backTypes, mediaType: .video, position: .back)
-        var lenses: [CameraLens] = []
-
-        for device in discovery.devices {
-            switch device.deviceType {
-            case .builtInUltraWideCamera:
-                lenses.append(CameraLens(id: "0.5x", label: "0.5×",
-                                         deviceType: .builtInUltraWideCamera, internalZoom: 1.0))
-            case .builtInWideAngleCamera:
-                lenses.append(CameraLens(id: "1x", label: "1×",
-                                         deviceType: .builtInWideAngleCamera, internalZoom: 1.0))
-                let optZoom = bestOpticalZoom(for: device)
-                lenses.append(CameraLens(id: "2x", label: "2×",
-                                         deviceType: .builtInWideAngleCamera, internalZoom: optZoom))
-            case .builtInTelephotoCamera:
-                lenses.append(CameraLens(id: "5x", label: "5×",
-                                         deviceType: .builtInTelephotoCamera, internalZoom: 1.0))
-            default: break
-            }
-        }
-        let order = ["0.5x", "1x", "2x", "5x"]
-        lenses.sort { order.firstIndex(of: $0.id) ?? 99 < order.firstIndex(of: $1.id) ?? 99 }
-        // Publish to UI (async – UI only), but also return synchronously for session setup
-        DispatchQueue.main.async { self.availableLenses = lenses }
-        return lenses
-    }
-
-    private func bestOpticalZoom(for device: AVCaptureDevice) -> CGFloat {
-        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
-        return switchOvers.first(where: { $0 > 1.0 }) ?? 2.0
-    }
-
     // MARK: - Initial session configuration (sessionQueue)
-    private func configureSession() throws -> CameraLens {
+    private func configureSession() throws {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         session.sessionPreset = .photo
 
-        // Use the synchronously-returned lens list — availableLenses on the main thread
-        // may not yet reflect these values when configureSession() runs on sessionQueue.
-        let lenses = buildLensCatalog()
-        guard let lens = lenses.first(where: { $0.id == "1x" }) ?? lenses.first else {
+        virtualDevice = Self.discoverVirtualDevice()
+        buildLensCatalog()
+        guard let lens = lensCatalog.first(where: { $0.id == "1x" }) ?? lensCatalog.first else {
             throw CameraError.lensUnavailable
         }
-        try attachDevice(lens: lens)
+        try attachInput(device: physicalDevice(for: lens), zoom: lens.internalZoom)
+        attachedLens = lens
 
         videoOutput.setSampleBufferDelegate(self,
             queue: DispatchQueue(label: "com.procamera.video", qos: .userInteractive))
@@ -170,17 +159,37 @@ final class CameraManager: NSObject, ObservableObject {
         session.addOutput(photoOutput)
         photoOutput.maxPhotoQualityPrioritization = .quality
         applyPhotoOutputFormats()
-        return lens
     }
 
-    // MARK: - Attach physical device (called inside begin/commit, on sessionQueue)
-    private func attachDevice(lens: CameraLens) throws {
-        guard let device = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [lens.deviceType], mediaType: .video, position: .back
-        ).devices.first else { throw CameraError.lensUnavailable }
+    // MARK: - Input switching (sessionQueue)
+    // 停在某个焦段上：输入是该焦段的物理镜头（1× / 2× 用主摄，48MP）。
+    // 手动连续变焦：输入换成虚拟多摄设备（三摄优先，其次双广角、双摄），0.5× ~ 10× 连续可调。
 
+    /// 连续变焦用的虚拟多摄设备；没有多摄的机型退到主摄本身。
+    private static func discoverVirtualDevice() -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = [
+            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera
+        ]
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: types, mediaType: .video, position: .back)
+        return types.compactMap { type in
+            discovery.devices.first { $0.deviceType == type }
+        }.first
+    }
+
+    private func physicalDevice(for lens: CameraLens) -> AVCaptureDevice? {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [lens.deviceType], mediaType: .video, position: .back).devices.first
+    }
+
+    private var inputIsVirtualDevice: Bool {
+        currentDeviceOnSessionQueue()?.uniqueID == virtualDevice?.uniqueID
+    }
+
+    /// 换输入（必须在 begin/commit 之间调用）并设置它在上面的 videoZoomFactor。
+    private func attachInput(device: AVCaptureDevice?, zoom: CGFloat) throws {
+        guard let device else { throw CameraError.lensUnavailable }
         let previous = session.inputs.first as? AVCaptureDeviceInput
-        var replacement: AVCaptureDeviceInput?
         if previous?.device.uniqueID != device.uniqueID {
             let input = try AVCaptureDeviceInput(device: device)
             if let previous { session.removeInput(previous) }
@@ -189,48 +198,194 @@ final class CameraManager: NSObject, ObservableObject {
                 throw CameraError.lensUnavailable
             }
             session.addInput(input)
-            replacement = input
         }
-
-        do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            let clamped = max(device.minAvailableVideoZoomFactor,
-                              min(lens.internalZoom, device.maxAvailableVideoZoomFactor))
-            device.videoZoomFactor = clamped
-        } catch {
-            if let replacement {
-                session.removeInput(replacement)
-                if let previous, session.canAddInput(previous) { session.addInput(previous) }
-            }
-            throw error
-        }
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        device.videoZoomFactor = max(device.minAvailableVideoZoomFactor,
+                                     min(zoom, device.maxAvailableVideoZoomFactor))
     }
 
-    // MARK: - Lens switching (wraps begin/commit on sessionQueue)
-    func switchLens(to lens: CameraLens) {
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if self.pendingCapture != nil {
-                self.pendingLens = lens
-                return
-            }
-            self.switchLensOnSessionQueue(to: lens)
-        }
-    }
-
-    private func switchLensOnSessionQueue(to lens: CameraLens) {
-        guard session.outputs.contains(photoOutput) else { return }
+    /// 把输入换成某个焦段对应的物理镜头。
+    private func attachPhysical(_ lens: CameraLens) {
+        // 拍照进行中不换镜头，等这一张拍完再换。
+        guard pendingCapture == nil else { pendingLens = lens; return }
+        pendingZoom = nil
         session.beginConfiguration()
         do {
-            try attachDevice(lens: lens)
+            try attachInput(device: physicalDevice(for: lens), zoom: lens.internalZoom)
             applyPhotoOutputFormats()
             session.commitConfiguration()
-            refreshPhotoOutputFormatsIfNeeded()
-            publishConfiguration(for: lens)
         } catch {
             session.commitConfiguration()
             DispatchQueue.main.async { self.diagnostics.sessionError = error.localizedDescription }
+            return
+        }
+        attachedLens = lens
+        refreshPhotoOutputFormatsIfNeeded()
+        publishConfiguration()
+    }
+
+    /// 把输入换成虚拟多摄设备，倍率对齐到当前物理镜头上的倍率。
+    private func attachVirtual() {
+        guard pendingCapture == nil, let virtual = virtualDevice else { return }
+        let current = currentDeviceOnSessionQueue()?.videoZoomFactor ?? 1
+        let zoom = attachedLens.map { current * $0.zoom / $0.internalZoom } ?? wideZoom
+        session.beginConfiguration()
+        do {
+            try attachInput(device: virtual, zoom: zoom)
+            applyPhotoOutputFormats()
+            session.commitConfiguration()
+        } catch {
+            session.commitConfiguration()
+            DispatchQueue.main.async { self.diagnostics.sessionError = error.localizedDescription }
+            return
+        }
+        attachedLens = nil
+        refreshPhotoOutputFormatsIfNeeded()
+        publishConfiguration()
+    }
+
+    // MARK: - Build lens catalog (sessionQueue)
+    private func buildLensCatalog() {
+        guard let device = virtualDevice else { return }
+        let constituents = device.constituentDevices
+        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+        let hasUltraWide = constituents.contains { $0.deviceType == .builtInUltraWideCamera }
+        let hasTelephoto = constituents.contains { $0.deviceType == .builtInTelephotoCamera }
+        // 虚拟设备上 zoomFactor 1.0 是超广角，第一个切换点就是广角主摄；没有超广角时 1.0 就是主摄。
+        wideZoom = hasUltraWide ? (switchOvers.first ?? 2) : 1
+
+        var lenses: [CameraLens] = []
+        if hasUltraWide {
+            lenses.append(CameraLens(id: "0.5x", label: "0.5×", zoom: 1,
+                                     deviceType: .builtInUltraWideCamera, internalZoom: 1))
+        }
+        lenses.append(CameraLens(id: "1x", label: "1×", zoom: wideZoom,
+                                 deviceType: .builtInWideAngleCamera, internalZoom: 1))
+        let teleZoom = hasTelephoto ? switchOvers.last : nil
+        // 2× 是主摄传感器中央的裁切（光学品质）；长焦正好落在 2× 时两者是同一个焦段。
+        if teleZoom.map({ abs($0 - wideZoom * 2) > 0.01 }) ?? true {
+            lenses.append(CameraLens(id: "2x", label: "2×", zoom: wideZoom * 2,
+                                     deviceType: .builtInWideAngleCamera, internalZoom: 2))
+        }
+        if let teleZoom {
+            lenses.append(Self.teleLens(zoom: teleZoom, wideZoom: wideZoom,
+                                        deviceType: .builtInTelephotoCamera))
+        }
+        lenses.sort { $0.zoom < $1.zoom }
+        lensCatalog = lenses
+        // Publish to UI (async – UI only); sessionQueue keeps its own copy in lensCatalog.
+        DispatchQueue.main.async { self.availableLenses = lenses }
+    }
+
+    private static func teleLens(zoom: CGFloat, wideZoom: CGFloat,
+                                 deviceType: AVCaptureDevice.DeviceType) -> CameraLens {
+        let ratio = zoom / wideZoom
+        let rounded = ratio.rounded()
+        if abs(ratio - rounded) < 0.05 {
+            return CameraLens(id: "\(Int(rounded))x", label: "\(Int(rounded))×", zoom: zoom,
+                              deviceType: deviceType, internalZoom: 1)
+        }
+        let text = String(format: "%.1f", ratio)
+        return CameraLens(id: "\(text)x", label: "\(text)×", zoom: zoom,
+                          deviceType: deviceType, internalZoom: 1)
+    }
+
+    // MARK: - Zoom (sessionQueue)
+    // 0.5× ~ 10× 连续可调；AI 的自动切镜只会把倍率落在某个物理焦段上，不会主动使用数码变焦。
+
+    /// 一键回弹到某个物理 / 光学品质焦段。
+    func switchLens(to lens: CameraLens) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.outputs.contains(self.photoOutput) else { return }
+            self.pinchBase = nil
+            guard self.inputIsVirtualDevice else {
+                self.attachPhysical(lens)   // 物理镜头之间直接换，和 V0.7 一样
+                return
+            }
+            // 虚拟设备上先平滑变焦到目标倍率，再换成物理镜头。
+            self.applyZoom(lens.zoom, animated: true)
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.4) {
+                // 捏合已经开始或拍照还没结束：先不换。
+                guard self.pinchBase == nil, self.pendingCapture == nil, self.inputIsVirtualDevice else { return }
+                self.attachPhysical(lens)
+            }
+        }
+    }
+
+    /// 双指捏合开始：换到虚拟多摄设备并记下当前倍率作为起点（如果正在平滑变焦，就从实际位置接上）。
+    func beginPinchZoom() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.outputs.contains(self.photoOutput) else { return }
+            if !self.inputIsVirtualDevice { self.attachVirtual() }
+            guard let device = self.currentDeviceOnSessionQueue() else { return }
+            self.pinchBase = device.videoZoomFactor
+        }
+    }
+
+    /// 双指捏合进行中，每帧调用。`scale` 是相对手势起点的倍率。
+    func updatePinchZoom(scale: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self, let base = self.pinchBase else { return }
+            self.applyZoom(base * scale, animated: false)
+        }
+    }
+
+    func endPinchZoom() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.pinchBase = nil
+            // 正好捏到某个焦段上：换回物理镜头，保住 48MP。
+            guard self.inputIsVirtualDevice, self.pendingCapture == nil,
+                  let zoom = self.currentDeviceOnSessionQueue()?.videoZoomFactor,
+                  let lens = self.lensCatalog.first(where: { abs($0.zoom - zoom) < 0.02 }) else { return }
+            self.attachPhysical(lens)
+        }
+    }
+
+    private func applyZoom(_ requested: CGFloat, animated: Bool) {
+        guard inputIsVirtualDevice, let device = currentDeviceOnSessionQueue(), requested.isFinite else { return }
+        // 拍照进行中不改焦距，等这一张拍完再切，避免拍到变焦过程中的画面。
+        if pendingCapture != nil { pendingZoom = requested; return }
+        pendingZoom = nil
+        let lower = max(1, device.minAvailableVideoZoomFactor)
+        let upper = max(lower, min(device.maxAvailableVideoZoomFactor, wideZoom * 10))
+        let target = min(upper, max(lower, requested))
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if animated {
+                // rate 的单位是「每秒放大几倍」，按距离换算，让每次切镜都落在 0.3 秒左右。
+                let stops = abs(log2(target / max(device.videoZoomFactor, 0.0001)))
+                device.ramp(toVideoZoomFactor: target, withRate: Float(max(2.5, stops / 0.3)))
+            } else {
+                // 直接赋值会取消进行中的平滑变焦，捏合手势随时可以接管。
+                device.videoZoomFactor = target
+            }
+        } catch {
+            print("CameraManager.applyZoom: \(error)")
+            return
+        }
+        publishZoom(target, device: device)
+    }
+
+    private func publishZoom(_ deviceZoom: CGFloat, device: AVCaptureDevice) {
+        // 物理镜头上的倍率要换算成虚拟设备上的倍率（主摄 1.0 对应虚拟设备的 2.0），再判断停在哪个焦段。
+        let virtualZoom: CGFloat
+        if inputIsVirtualDevice {
+            virtualZoom = deviceZoom
+        } else if let lens = attachedLens {
+            virtualZoom = deviceZoom * lens.zoom / lens.internalZoom
+        } else {
+            virtualZoom = wideZoom
+        }
+        let display = virtualZoom / wideZoom
+        let lens = lensCatalog.first { abs($0.zoom - virtualZoom) < 0.02 }
+        let focal = Self.equivalentFocalLength(for: device)
+        DispatchQueue.main.async {
+            self.zoomFactor = display
+            self.currentLens = lens
+            self.diagnostics.focalLength = focal
         }
     }
 
@@ -273,16 +428,18 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func publishConfiguration(for lens: CameraLens) {
-        if let device = currentDeviceOnSessionQueue() { updateDiagnostics(device: device) }
+    private func publishConfiguration() {
+        guard let device = currentDeviceOnSessionQueue() else { return }
+        let name = device.localizedName
         let supportsProRAW = photoOutput.isAppleProRAWSupported && photoOutput.isAppleProRAWEnabled
         let dimensions = photoOutput.maxPhotoDimensions
         DispatchQueue.main.async {
-            self.currentLens = lens
+            self.diagnostics.lensName = name
             self.supportsProRAW = supportsProRAW
             self.diagnostics.photoResolution = "\(dimensions.width)×\(dimensions.height)"
             self.diagnostics.sessionError = nil
         }
+        publishZoom(device.videoZoomFactor, device: device)
     }
 
     private func currentDeviceOnSessionQueue() -> AVCaptureDevice? {
@@ -290,27 +447,12 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Diagnostics (sessionQueue)
-    private func updateDiagnostics(device: AVCaptureDevice) {
-        let name = device.localizedName
-        // Derive 35mm-equivalent focal length from videoFieldOfView (dynamic per activeFormat)
-        let fovDeg = Double(device.activeFormat.videoFieldOfView)
-        let fovRad = fovDeg * .pi / 180.0
-        let eqMM: Int
-        if fovRad > 0 {
-            eqMM = Int((36.0 / (2.0 * tan(fovRad / 2.0))).rounded())
-        } else {
-            switch device.deviceType {
-            case .builtInUltraWideCamera:   eqMM = 13
-            case .builtInWideAngleCamera:   eqMM = 24
-            case .builtInTelephotoCamera:   eqMM = 120
-            default:                         eqMM = 0
-            }
-        }
-        let focal = eqMM > 0 ? "\(eqMM)mm (等效)" : "-"
-        DispatchQueue.main.async {
-            self.diagnostics.lensName = name
-            self.diagnostics.focalLength = focal
-        }
+    /// 等效 35mm 焦距。虚拟设备的 videoFieldOfView 是 zoomFactor 1.0 时的视角，乘上当前倍率即可。
+    private static func equivalentFocalLength(for device: AVCaptureDevice) -> String {
+        let fovRad = Double(device.activeFormat.videoFieldOfView) * .pi / 180.0
+        guard fovRad > 0 else { return "-" }
+        let mm = 36.0 / (2.0 * tan(fovRad / 2.0)) * Double(device.videoZoomFactor)
+        return "\(Int(mm.rounded()))mm (等效)"
     }
 
     func updateExposureDiagnostics() {
@@ -552,7 +694,11 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         defer {
             if let lens = pendingLens {
                 pendingLens = nil
-                switchLensOnSessionQueue(to: lens)
+                attachPhysical(lens)
+            }
+            if let zoom = pendingZoom {
+                pendingZoom = nil
+                applyZoom(zoom, animated: false)
             }
         }
 

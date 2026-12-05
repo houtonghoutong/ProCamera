@@ -59,7 +59,7 @@ private struct RecipeCard: View {
                         .foregroundStyle(.black)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(record.mode == .portrait ? Color.yellow : Color.mint, in: Capsule())
+                        .background(record.mode.tagColor, in: Capsule())
                     Text(record.savedAtText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)

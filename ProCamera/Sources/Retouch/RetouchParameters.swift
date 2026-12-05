@@ -157,6 +157,31 @@ enum RetouchParameter: String, CaseIterable, Codable, CodingKey, Identifiable, S
     }
 }
 
+/// AI 与预设（快捷模板、历史配方）允许触及的人像局部调光边界。
+/// 人物和背景的明暗差再大就容易出现廉价的假 HDR 感，所以自动来源一律收在这个范围内；
+/// 用户自己拖动微调滑块时不受限制。
+enum RetouchSafety {
+    static let subjectEV: ClosedRange<Double> = -1...0.25
+    static let backgroundEV: ClosedRange<Double> = -0.25...1
+
+    static func clamp(_ parameter: RetouchParameter, _ value: Double) -> Double {
+        switch parameter {
+        case .subjectEV: return min(subjectEV.upperBound, max(subjectEV.lowerBound, value))
+        case .backgroundEV: return min(backgroundEV.upperBound, max(backgroundEV.lowerBound, value))
+        default: return parameter.clamped(value)
+        }
+    }
+
+    /// 把一组参数收进安全边界。
+    static func clamp(_ adjustments: RetouchAdjustments) -> RetouchAdjustments {
+        var result = RetouchAdjustments()
+        for (parameter, value) in adjustments.nonZero {
+            result[parameter] = clamp(parameter, value)
+        }
+        return result
+    }
+}
+
 /// 一组微调参数。只保存非零值，0 视为"未调整"，因此空字典就是原图状态。
 struct RetouchAdjustments: Equatable, Sendable {
     private var values: [RetouchParameter: Double] = [:]

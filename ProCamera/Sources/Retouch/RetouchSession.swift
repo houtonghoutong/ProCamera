@@ -90,6 +90,8 @@ final class RetouchSession: ObservableObject {
     var formatLabel: String? { isRAW ? "RAW" : prepared?.sourceFormat }
     var previewLongEdge: Int? { prepared.map { max($0.original.width, $0.original.height) } }
     var adjustments: RetouchAdjustments { recipe.adjustments }
+    /// 当前这张照片上真正生效的非零参数个数（不适用于当前场景的参数不计入）。
+    var activeAdjustmentCount: Int { availableParameters.filter { recipe.adjustments[$0] != 0 }.count }
 
     private var snapshot: Snapshot { Snapshot(recipe: recipe, touched: touched) }
 
@@ -138,7 +140,8 @@ final class RetouchSession: ObservableObject {
         do {
             try await Task.sleep(for: .milliseconds(100))
             let file = try await TemporaryPhotoFile.original(from: asset)
-            let preview = try await engine.prepare(source: file.url)
+            // 美食照片强制跳过人像分割，保证食物纹理锐利清晰。
+            let preview = try await engine.prepare(source: file.url, detectsPerson: storedMode != .food)
             guard generation == loadID, !Task.isCancelled else { return }
             source = file
             prepared = preview
@@ -290,7 +293,7 @@ final class RetouchSession: ObservableObject {
         var next = recipe.adjustments
         var changed: [RetouchParameter: Double] = [:]
         for (parameter, delta) in template.adjustments where isAvailable(parameter) {
-            let value = parameter.clamped(next[parameter] + delta)
+            let value = RetouchSafety.clamp(parameter, next[parameter] + delta)
             guard value != next[parameter] else { continue }
             next[parameter] = value
             changed[parameter] = value
@@ -306,12 +309,13 @@ final class RetouchSession: ObservableObject {
     }
 
     /// 套用一条历史配方：基础风格、强度和全部参数一起落到当前照片上，不适用的参数自动跳过。
+    /// 人像局部调光按安全边界收紧（预设不产生假 HDR 感），想更重可以再手动拖滑块。
     func apply(_ record: RetouchMemoryRecord) {
         guard canEdit else { return }
         var adjustments = RetouchAdjustments()
         for (key, value) in record.adjustments {
             guard let parameter = RetouchParameter(rawValue: key), isAvailable(parameter) else { continue }
-            adjustments[parameter] = value
+            adjustments[parameter] = RetouchSafety.clamp(parameter, value)
         }
         let next = RetouchRecipe(style: RetouchStyle(rawValue: record.style) ?? .original,
                                  strength: record.intensity, adjustments: adjustments)
@@ -324,12 +328,37 @@ final class RetouchSession: ObservableObject {
         queuePreview()
     }
 
-    /// 手动切换人像 / 风景标签，并记住该照片的选择，方便对历史照片生效。
+    /// 手动切换人像 / 风景 / 美食标签，并记住该照片的选择，方便对历史照片生效。
     func setMode(_ newMode: ShootingMode) {
         modeIsKnown = true
         guard mode != newMode else { return }
         mode = newMode
         if let assetID { PhotoModeStore.set(newMode, for: assetID) }
+        updateMaskForMode()
+    }
+
+    /// 美食模式强制跳过人像蒙版；切回人像 / 风景时再补一次分割。只重做蒙版，不重新解码。
+    private func updateMaskForMode() {
+        guard let prepared else { return }
+        let detectsPerson = mode != .food
+        guard prepared.detectsPerson != detectsPerson else { return }
+        let loadID = generation
+        Task { [weak self, engine] in
+            do {
+                let updated = try await engine.remask(prepared, detectsPerson: detectsPerson)
+                // 连续切换时，较早的那次结果可能后到：只接受与当前模式一致的结果。
+                guard let self, self.generation == loadID, !Task.isCancelled,
+                      updated.detectsPerson == (self.mode != .food) else { return }
+                self.prepared = updated
+                self.edited = nil
+                self.queuePreview()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.generation == loadID else { return }
+                self.message = error.localizedDescription
+            }
+        }
     }
 
     func requestAI() {
@@ -341,6 +370,15 @@ final class RetouchSession: ObservableObject {
         aiRequestID = requestID
         isTuning = true
         message = nil
+        // 先把旧的风格叠加层和微调清掉，AI 的结果永远落在原图上，
+        // 不会叠在已有的重度滤镜上导致色彩溢出。这一步记入撤销栈，失败时原样还回。
+        let before = snapshot
+        let redoBefore = redoStack
+        commit()
+        recipe = RetouchRecipe.original
+        touched = []
+        edited = nil
+        queuePreview()
         aiTask = Task { [weak self, engine] in
             defer {
                 if let self, self.aiRequestID == requestID { self.cancelAI() }
@@ -362,15 +400,18 @@ final class RetouchSession: ObservableObject {
                         adjustments[parameter] = 0
                     }
                 }
-                self.commit()
-                self.recipe.style = tuning.style
-                self.recipe.adjustments = adjustments
-                self.recipe.aiReason = tuning.reason
-                self.touched = Set(adjustments.nonZero.keys)
+                self.recipe = RetouchRecipe(style: tuning.style, strength: RetouchRecipe.defaultStrength,
+                                            adjustments: RetouchSafety.clamp(adjustments),
+                                            aiReason: tuning.reason)
+                self.touched = Set(self.recipe.adjustments.nonZero.keys)
                 self.edited = nil
                 self.queuePreview()
             } catch {
                 guard let self, self.aiRequestID == requestID, !Task.isCancelled else { return }
+                // 网络或解析失败：把点击前的状态原样还回去，不让一次失败吃掉用户已有的修改。
+                if self.undoStack.last == before { self.undoStack.removeLast() }
+                self.redoStack = redoBefore
+                self.restore(before)
                 self.message = "AI 调参失败：\(error.localizedDescription)"
             }
         }
@@ -409,12 +450,13 @@ final class RetouchSession: ObservableObject {
     }
 
     /// 保存即学习：把这张成片最终保留的全部非零微调参数记入本地记忆库。
+    /// 当前场景下不生效的参数（例如美食照片上的人像局部）不记进去。
     private func remember(recipe: RetouchRecipe, isRAW: Bool) {
         RetouchMemoryStore.shared.append(RetouchMemoryRecord(
             mode: mode,
             isRAW: isRAW,
             style: recipe.style.rawValue,
-            adjustments: recipe.adjustments.nonZero,
+            adjustments: Dictionary(uniqueKeysWithValues: recipe.adjustments.nonZero.filter { isAvailable($0.key) }),
             intensity: (recipe.strength * 100).rounded() / 100,
             timestamp: Date().timeIntervalSince1970))
     }

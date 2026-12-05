@@ -20,8 +20,11 @@ enum RetouchStyle: String, CaseIterable, Sendable {
 
 /// 一张照片当前的精修配方：基础风格（按强度混合）+ 叠加在其上的全参数微调。
 struct RetouchRecipe: Equatable, Sendable {
+    /// 风格与 AI 调参的默认总强度。75% 时一眼就能看出被修过，45% 保留质感又几乎看不出痕迹。
+    static let defaultStrength = 0.45
+
     var style: RetouchStyle = .natural
-    var strength: Double = 0.75
+    var strength: Double = RetouchRecipe.defaultStrength
     var adjustments = RetouchAdjustments()
     /// 最近一次 AI 调参给出的思路，界面上显示一行说明。
     var aiReason: String?
@@ -66,11 +69,16 @@ struct RetouchPreview: Sendable {
     /// 生成 `original` 时用到的 RAW 专属参数，用来判断是否需要重新解码。
     var rawAdjustments: [RetouchParameter: Double] = [:]
     var sourceURL: URL? = nil
+    /// 这张预览是否做过人像分割。美食模式为 false，强制跳过蒙版。
+    var detectsPerson = true
 }
 
 actor RetouchEngine {
     static let previewLongEdge: CGFloat = 2048
     static let minimumPersonCoverage = 0.02
+    /// 人物蒙版的高斯羽化半径，占画面长边的比例。
+    /// 1.5% 的羽化让人物与背景的明暗过渡彻底柔和，不会出现贴纸一样的硬边或白边。
+    static let maskFeatherRatio: CGFloat = 0.015
     private let context: CIContext
     private let workingSpace: CGColorSpace
     private let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
@@ -95,12 +103,32 @@ actor RetouchEngine {
         }
     }
 
-    func prepare(source: URL) throws -> RetouchPreview {
+    /// 准备一张照片的预览。`detectsPerson` 为 false 时完全跳过人像分割（美食模式）。
+    func prepare(source: URL, detectsPerson: Bool = true) throws -> RetouchPreview {
         try Task.checkCancellation()
         cachedBase = nil
         let decoded = try decode(source, maxDimension: Self.previewLongEdge, raw: RetouchAdjustments())
         let proxy = try rasterize(decoded.image, colorSpace: decoded.colorSpace)
+        let (mask, lighting) = try personMatte(in: proxy, detectsPerson: detectsPerson)
+        return RetouchPreview(original: proxy, mask: mask, lighting: lighting,
+                              sourceFormat: decoded.sourceFormat, isRAW: decoded.isRaw,
+                              rawAdjustments: [:], sourceURL: source, detectsPerson: detectsPerson)
+    }
+
+    /// 只重做人物蒙版和光照测量，不重新解码。精修页切换场景模式时用：
+    /// 切到美食强制丢掉蒙版，切回人像 / 风景再补一次分割。
+    func remask(_ prepared: RetouchPreview, detectsPerson: Bool) throws -> RetouchPreview {
         try Task.checkCancellation()
+        let (mask, lighting) = try personMatte(in: prepared.original, detectsPerson: detectsPerson)
+        return RetouchPreview(original: prepared.original, mask: mask, lighting: lighting,
+                              sourceFormat: prepared.sourceFormat, isRAW: prepared.isRAW,
+                              rawAdjustments: prepared.rawAdjustments, sourceURL: prepared.sourceURL,
+                              detectsPerson: detectsPerson)
+    }
+
+    private func personMatte(in proxy: CGImage, detectsPerson: Bool) throws -> (mask: CIImage?, lighting: RetouchLighting?) {
+        try Task.checkCancellation()
+        guard detectsPerson else { return (nil, nil) }
         let request = VNGeneratePersonSegmentationRequest()
         request.qualityLevel = .accurate
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
@@ -119,9 +147,7 @@ actor RetouchEngine {
         }
         try Task.checkCancellation()
         let lighting = mask.flatMap { measureLighting(in: CIImage(cgImage: proxy), mask: $0) }
-        return RetouchPreview(original: proxy, mask: lighting == nil ? nil : mask, lighting: lighting,
-                              sourceFormat: decoded.sourceFormat, isRAW: decoded.isRaw,
-                              rawAdjustments: [:], sourceURL: source)
+        return (lighting == nil ? nil : mask, lighting)
     }
 
     /// RAW 专属参数（降噪、局部动态范围）只能在解码阶段生效，所以改它们时要重新解码预览图。
@@ -135,7 +161,8 @@ actor RetouchEngine {
         let lighting = prepared.mask.flatMap { measureLighting(in: CIImage(cgImage: proxy), mask: $0) }
         return RetouchPreview(original: proxy, mask: lighting == nil ? nil : prepared.mask, lighting: lighting,
                               sourceFormat: prepared.sourceFormat, isRAW: prepared.isRAW,
-                              rawAdjustments: raw.rawValues, sourceURL: source)
+                              rawAdjustments: raw.rawValues, sourceURL: source,
+                              detectsPerson: prepared.detectsPerson)
     }
 
     static func personCoverage(in mask: CVPixelBuffer) -> Double {
@@ -344,6 +371,15 @@ actor RetouchEngine {
             .transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
     }
 
+    /// 把蒙版放大到画面尺寸并做高斯羽化。半径按画面长边动态适配：
+    /// 2048 px 的预览约 31 px，满分辨率导出时等比放大，预览和成片的过渡宽度一致。
+    private func featheredMask(_ mask: CIImage, to extent: CGRect) -> CIImage {
+        let radius = max(extent.width, extent.height) * Self.maskFeatherRatio
+        return scaledMask(mask, to: extent).clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            .cropped(to: extent)
+    }
+
     private func measureLighting(in photo: CIImage, mask: CIImage) -> RetouchLighting? {
         let small = resized(photo, maxDimension: 256)
         let extent = small.extent
@@ -388,9 +424,7 @@ actor RetouchEngine {
         let subjectEV = a[.subjectEV]
         let backgroundEV = a[.backgroundEV]
         if let mask, subjectEV != 0 || backgroundEV != 0 {
-            let feathered = scaledMask(mask, to: extent).clampedToExtent()
-                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(0.75, scale * 1.6)])
-                .cropped(to: extent)
+            let feathered = featheredMask(mask, to: extent)
             let subject = exposure(out, ev: subjectEV)
             let background = exposure(out, ev: backgroundEV)
             out = blend(subject, over: background, using: feathered).cropped(to: extent)
@@ -548,10 +582,7 @@ actor RetouchEngine {
             .applyingFilter("CIHighlightShadowAdjust", parameters: [
                 "inputHighlightAmount": 0.92, "inputShadowAmount": backlight > 0 ? 0.12 : 0.04
             ])
-        let radius = max(0.75, max(original.extent.width, original.extent.height) / Self.previewLongEdge * 1.6)
-        let feathered = scaledMask(mask, to: original.extent).clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-            .cropped(to: original.extent)
+        let feathered = featheredMask(mask, to: original.extent)
         return blend(subject, over: background, using: feathered).cropped(to: original.extent)
     }
 
@@ -591,15 +622,17 @@ actor RetouchEngine {
         case .original:
             return image
         case .natural:
-            return tuned.applyingFilter("CIVibrance", parameters: [kCIInputAmountKey: protectedSubject ? 0.08 : 0.14])
+            // 只用温和的自然饱和度和轻微锐化，不动整体反差，肤色保持干净。
+            return tuned.applyingFilter("CIVibrance", parameters: [kCIInputAmountKey: protectedSubject ? 0.06 : 0.10])
                 .applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: protectedSubject ? 0.07 : 0.14])
         case .film:
+            // 高光滚落到 0.92 / 0.965，黑场略微抬起；降饱和从 0.84 收到 0.90，画面不发灰。
             var soft = tuned.applyingFilter("CIToneCurve", parameters: [
                 "inputPoint0": CIVector(x: 0, y: protectedSubject ? 0.024 : 0.067),
                 "inputPoint1": CIVector(x: 0.25, y: protectedSubject ? 0.275 : 0.309),
                 "inputPoint2": CIVector(x: 0.5, y: 0.53), "inputPoint3": CIVector(x: 0.75, y: 0.744),
                 "inputPoint4": CIVector(x: 1, y: protectedSubject ? 0.965 : 0.92)
-            ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: protectedSubject ? 0.96 : 0.84])
+            ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: protectedSubject ? 0.98 : 0.90])
             if !protectedSubject {
                 soft = soft.applyingFilter("CIColorPolynomial", parameters: [
                     "inputRedCoefficients": CIVector(x: -0.007, y: 0.976, z: 0.059, w: 0),
@@ -613,8 +646,9 @@ actor RetouchEngine {
             ])
             return grain.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: soft])
         case .cinematic:
+            // 反差增量从 1.08 收到 1.04（人物 1.015），配合 gradeImage 里的高光压缩，暗部和高光都不硬。
             let shaped = tuned.applyingFilter("CIColorControls", parameters: [
-                kCIInputContrastKey: protectedSubject ? 1.025 : 1.08, kCIInputSaturationKey: 0.96
+                kCIInputContrastKey: protectedSubject ? 1.015 : 1.04, kCIInputSaturationKey: 0.96
             ])
             guard !protectedSubject else { return shaped }
             return shaped.applyingFilter("CIColorPolynomial", parameters: [

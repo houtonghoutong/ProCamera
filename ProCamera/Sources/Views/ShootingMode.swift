@@ -4,11 +4,13 @@ import SwiftUI
 enum ShootingMode: String, Codable, CaseIterable, Sendable {
     case portrait
     case landscape
+    case food
 
     var title: String {
         switch self {
         case .portrait: return "人像"
         case .landscape: return "风景"
+        case .food: return "美食"
         }
     }
 
@@ -17,6 +19,16 @@ enum ShootingMode: String, Codable, CaseIterable, Sendable {
         switch self {
         case .portrait: return "人像"
         case .landscape: return "风景/静物"
+        case .food: return "美食"
+        }
+    }
+
+    /// 配方卡片上模式标签的底色。
+    var tagColor: Color {
+        switch self {
+        case .portrait: return .yellow
+        case .landscape: return .mint
+        case .food: return .orange
         }
     }
 }
@@ -79,6 +91,9 @@ struct ShootingModeSwitch: View {
                     Text(item.title)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(selected ? .black : .white.opacity(0.85))
+                        // 三个胶囊并排时也不能把「人像」挤成两行。
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 30)
                         .background {

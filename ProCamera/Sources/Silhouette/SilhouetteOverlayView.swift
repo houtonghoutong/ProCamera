@@ -4,14 +4,15 @@ import UIKit
 /// Renders the professional viewfinder guide (L-shaped corner marks + smooth human outline)
 /// on top of the camera preview. `state` rect is in normalised 0–1 view coordinates (origin top-left).
 ///
-/// 手势分工：双指缩放由取景器全屏容器接管（见 `CameraView`），这里只负责拖拽热区和双击复位。
+/// 手势分工：双指捏合由预览层和这里的热区统一转给 `CameraView`（未锁定时缩放剪影，其余情况变焦），
+/// 这里只负责拖拽热区和双击复位。
 struct SilhouetteOverlayView: View {
     @Binding var state: SilhouetteState?
     var matchGreen: Bool = false
-    /// 全屏双指缩放的实时倍率。
-    var liveScale: CGFloat = 1
     /// 全屏缩放的活跃记录，拖拽热区据此在捏合期间让位。
     var pinchActivity = PinchActivity()
+    /// 落在热区上的双指捏合，和落在预览层上的捏合走同一个处理函数。
+    var onPinch: (CameraPreviewView.ZoomPinch) -> Void = { _ in }
 
     @State private var dragBase: CGRect?
     @State private var isDragging = false
@@ -44,7 +45,6 @@ struct SilhouetteOverlayView: View {
                                      tone: SilhouetteTone(locked: s.isLocked, matched: matchGreen),
                                      isLifted: isDragging)
                         .frame(width: frame.width, height: frame.height)
-                        .scaleEffect(displayScale(for: s))
                         .position(x: frame.midX, y: frame.midY)
                         .allowsHitTesting(false)
                     // 透明触控热区：至少 120×160pt，缩得很小时也点得到；锁定后完全让给取景器。
@@ -55,7 +55,8 @@ struct SilhouetteOverlayView: View {
                         onBegan: beginDrag,
                         onChanged: { drag(by: $0, viewSize: geo.size) },
                         onEnded: endDrag,
-                        onDoubleTap: resetSilhouette)
+                        onDoubleTap: resetSilhouette,
+                        onPinch: onPinch)
                         .frame(width: max(frame.width, 120), height: max(frame.height, 160))
                         .position(x: frame.midX, y: frame.midY)
                 }
@@ -70,13 +71,6 @@ struct SilhouetteOverlayView: View {
                y: r.origin.y * size.height,
                width: r.width  * size.width,
                height: r.height * size.height)
-    }
-
-    /// 双指缩放过程中的显示倍率，夹在 0.25x ~ 1.8x 之内，所以怎么捏都不会缩到看不见或撑出屏幕。
-    private func displayScale(for s: SilhouetteState) -> CGFloat {
-        guard liveScale != 1, s.scale > 0 else { return 1 }
-        let range = SilhouetteState.scaleRange
-        return min(range.upperBound, max(range.lowerBound, s.scale * liveScale)) / s.scale
     }
 
     // MARK: - Drag
@@ -151,6 +145,7 @@ private struct SilhouetteDragHandle: UIViewRepresentable {
     let onChanged: (CGSize) -> Void
     let onEnded: () -> Void
     let onDoubleTap: () -> Void
+    let onPinch: (CameraPreviewView.ZoomPinch) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -163,8 +158,12 @@ private struct SilhouetteDragHandle: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator,
                                                action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        // 捏合手势直接挂在热区上：手指落在剪影里也能缩放剪影，不会被热区挡住。
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
+                                             action: #selector(Coordinator.handlePinch(_:)))
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
@@ -213,6 +212,15 @@ private struct SilhouetteDragHandle: UIViewRepresentable {
         @objc func handleDoubleTap(_ tap: UITapGestureRecognizer) {
             guard tap.state == .ended else { return }
             parent.onDoubleTap()
+        }
+
+        @objc func handlePinch(_ pinch: UIPinchGestureRecognizer) {
+            switch pinch.state {
+            case .began: parent.onPinch(.began)
+            case .changed: parent.onPinch(.changed(pinch.scale))
+            case .ended, .cancelled, .failed: parent.onPinch(.ended)
+            default: break
+            }
         }
     }
 }

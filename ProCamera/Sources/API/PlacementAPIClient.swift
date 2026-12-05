@@ -138,7 +138,47 @@ final class PlacementAPIClient {
         composition_grid：地平线或主体适合三分法用 thirds，对称或居中主体用 center，有明显斜线引导用 diagonal，否则 none。
         """
         let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 200)
-        return try decodeResponse(LandscapeResponse.self, from: content)
+        return try decodeScene(content, whitelist: candidates)
+    }
+
+    // MARK: - AI 美食取景
+    // 复用同一视觉模型（enable_thinking: false，预览图 ≤768px）。焦段只在 1x / 2x 之间选，
+    // 重点给出拍摄角度建议。
+    func requestFood(image: UIImage, currentLens: String, availableLenses: [String]) async throws -> LandscapeResponse {
+        let candidates = FoodLens.whitelist.filter { availableLenses.isEmpty || availableLenses.contains($0) }
+        if APIConfig.useMock || APIConfig.apiKey.isEmpty {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return mockFood(currentLens: currentLens, candidates: candidates)
+        }
+
+        guard let imageData = image.jpegData(compressionQuality: 0.6) else {
+            throw PlacementAPIError.imageEncodingFailed
+        }
+        let lensList = candidates.map { "\"\($0)\"" }.joined(separator: ", ")
+        let prompt = """
+        你是一位专业美食摄影师。当前使用的焦段是 \(currentLens)。请分析这张取景画面，判断最适合的焦段与拍摄角度。
+        严格以 JSON 格式返回，不要包含任何其他文字：
+        {
+          "recommended_lens": "1x" | "2x",
+          "composition_grid": "thirds" | "center" | "diagonal" | "none",
+          "move_tip": "不超过18字的拍摄角度建议",
+          "reason": "不超过15字的焦段与构图理由"
+        }
+        recommended_lens 只能从 [\(lensList)] 中选择，严禁发明其他倍率。优先用 2x 虚化杂乱桌面、突出食物主体；
+        只有整桌菜品需要完整收纳时才用 1x；绝不使用 0.5x 广角，以免食物边缘畸变。如果当前焦段已经合适，就原样返回当前镜头。
+        move_tip 重点给出拍摄角度建议，例如"建议 45° 侧俯拍突出层次"或"90° 垂直俯拍居中对齐"，不要写无关内容。
+        composition_grid：单个菜品居中用 center，多个菜品或桌面摆盘用 thirds，有斜线引导用 diagonal，否则 none。
+        """
+        let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 200)
+        return try decodeScene(content, whitelist: candidates)
+    }
+
+    /// 解析取景建议；模型给出的焦段不在当前模式的白名单里时直接丢弃，其余字段照常返回。
+    private func decodeScene(_ text: String, whitelist: [String]) throws -> LandscapeResponse {
+        let response = try decodeResponse(LandscapeResponse.self, from: text)
+        guard let lens = response.recommendedLens, !whitelist.contains(lens) else { return response }
+        return LandscapeResponse(recommendedLens: nil, compositionGrid: response.compositionGrid,
+                                 moveTip: response.moveTip, reason: response.reason)
     }
 
     /// 本地 Mock：模拟一次切镜，便于离线体验自动切镜与撤销。
@@ -157,6 +197,17 @@ final class PlacementAPIClient {
                                  moveTip: "压低机位，地平线放下三分线", reason: reason)
     }
 
+    /// 本地 Mock：美食模式优先 2×（虚化杂乱桌面、避免广角畸变），并给出一条角度建议。
+    private func mockFood(currentLens: String, candidates: [String]) -> LandscapeResponse {
+        let lens = candidates.contains("2x") ? "2x" : (candidates.first ?? "1x")
+        let alreadyThere = lens == currentLens
+        return LandscapeResponse(
+            recommendedLens: lens,
+            compositionGrid: alreadyThere ? .center : .thirds,
+            moveTip: alreadyThere ? "90° 垂直俯拍居中对齐" : "建议 45° 侧俯拍突出层次",
+            reason: alreadyThere ? "2× 已是最佳焦段（Mock）" : "2× 虚化杂乱桌面（Mock）")
+    }
+
     // MARK: - AI 智能调参（带个性化审美上下文）
     // 返回值会直接填进精修页的微调滑块，字段名与 RetouchParameter.rawValue 一致。
     func requestRetouchTuning(jpeg: Data, context: RetouchAIContext) async throws -> RetouchTuning {
@@ -169,10 +220,11 @@ final class PlacementAPIClient {
         保护肤色和高光，只建议曝光与调色，不改变五官、人物形态或画面内容。
         JSON 字段：style（natural、film 或 cinematic），reason（15 字以内简体中文的修图思路），
         以及下列数值参数。所有数值必须为 JSON 数字，未建议调整的参数不要输出该字段：
-        exposure、subject_ev、background_ev（-1 至 1，单位 EV）；
+        exposure、subject_ev、background_ev（-1 至 1，单位 EV；subject_ev 不超过 +0.25，background_ev 不低于 -0.25）；
         highlights、shadows、contrast、black_point、warmth、tint、vibrance、saturation、sharpness、clarity、vignette（-1 至 1）；
         grain（0 至 1）。
-        所有参数都是相对原图的偏移，0 表示不调整。建议轻微调节，日光不要无故变暖。
+        所有参数都是相对原图的偏移，0 表示不调整。建议轻微调节，克制优先：不要同时大幅提高饱和度与对比度，
+        优先用 vibrance 提色；日光不要无故变暖。
         """
         if context.isRAW {
             prompt += """
@@ -187,6 +239,8 @@ final class PlacementAPIClient {
             prompt += "以人物为主体，优先保证肤色干净、面部亮度合适，subject_ev 与 background_ev 用于区分人物与背景。"
         case .landscape:
             prompt += "以风景/静物为主体，重点调整全局曝光、对比度与色温；画面中没有明确人物主体时 subject_ev 与 background_ev 返回 0。"
+        case .food:
+            prompt += "以食物为主体，优先保证色泽温暖诱人、高光柔和不过曝、食物纹理清晰；画面中没有明确人物主体时 subject_ev 与 background_ev 返回 0。"
         }
         if let preference = context.preference {
             prompt += "\n\n【用户的\(context.mode.promptName)审美偏好】\(preference)\n请在不违背当前画面真实光线的前提下尽量贴合这份偏好。"
@@ -220,6 +274,10 @@ final class PlacementAPIClient {
             values = ["exposure": 0.0, "subject_ev": 0, "background_ev": 0, "warmth": -0.12,
                       "contrast": 0.15, "highlights": -0.18, "shadows": 0.10, "vibrance": 0.12,
                       "clarity": 0.10, "vignette": 0.08]
+        case .food:
+            style = "natural"
+            values = ["exposure": 0.05, "warmth": 0.14, "vibrance": 0.12, "highlights": -0.14,
+                      "shadows": 0.10, "sharpness": 0.12, "clarity": 0.08]
         }
         if context.isRAW {
             values["luminance_nr"] = 0.3

@@ -36,6 +36,7 @@ struct SettingsView: View {
 
     @AppStorage(AestheticProfile.portraitKey) private var portraitPreference = AestheticProfile.defaultPortrait
     @AppStorage(AestheticProfile.landscapeKey) private var landscapePreference = AestheticProfile.defaultLandscape
+    @AppStorage(AestheticProfile.foodKey) private var foodPreference = AestheticProfile.defaultFood
     @ObservedObject private var memory = RetouchMemoryStore.shared
 
     var body: some View {
@@ -115,10 +116,12 @@ struct SettingsView: View {
                                      defaultText: AestheticProfile.defaultPortrait)
                     preferenceEditor(title: "风景/静物审美偏好", text: $landscapePreference,
                                      defaultText: AestheticProfile.defaultLandscape)
+                    preferenceEditor(title: "美食审美偏好", text: $foodPreference,
+                                     defaultText: AestheticProfile.defaultFood)
                 } header: {
                     Text("分场景审美档案")
                 } footer: {
-                    Text("用大白话描述你喜欢的成片效果。「AI 智能调参」会按照片的场景模式带上对应偏好。修改后自动保存。")
+                    Text("用大白话描述你喜欢的成片效果。「AI 智能调参」会按照片的场景模式带上对应偏好，三种场景的偏好和修图记忆互相隔离。修改后自动保存。")
                 }
 
                 Section {
@@ -127,8 +130,8 @@ struct SettingsView: View {
                             .monospacedDigit()
                     }
                     if !memory.records.isEmpty {
-                        LabeledContent("人像 / 风景") {
-                            Text("\(memory.count(for: .portrait)) / \(memory.count(for: .landscape))")
+                        LabeledContent("人像 / 风景 / 美食") {
+                            Text("\(memory.count(for: .portrait)) / \(memory.count(for: .landscape)) / \(memory.count(for: .food))")
                                 .monospacedDigit()
                         }
                     }

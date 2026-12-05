@@ -9,10 +9,18 @@ struct CameraPreviewView: UIViewRepresentable {
         case ended
     }
 
+    /// 双指捏合：剪影未锁定时驱动相机连续变焦。`scale` 是相对手势起点的倍率。
+    enum ZoomPinch {
+        case began
+        case changed(CGFloat)
+        case ended
+    }
+
     let session: AVCaptureSession
     var canAdjustExposure: Bool
     var onTapFocus: (CGPoint, CGPoint) -> Void
     var onExposureDrag: (ExposureDrag) -> Void
+    var onPinch: (ZoomPinch) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(preview: self) }
 
@@ -27,8 +35,11 @@ struct CameraPreviewView: UIViewRepresentable {
                                          action: #selector(Coordinator.handleExposureDrag(_:)))
         pan.maximumNumberOfTouches = 1
         pan.delegate = context.coordinator
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
+                                             action: #selector(Coordinator.handlePinch(_:)))
         view.addGestureRecognizer(tap)
         view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
@@ -62,6 +73,15 @@ struct CameraPreviewView: UIViewRepresentable {
             case .began: preview.onExposureDrag(.began)
             case .changed: preview.onExposureDrag(.changed(pan.translation(in: pan.view).y))
             case .ended, .cancelled, .failed: preview.onExposureDrag(.ended)
+            default: break
+            }
+        }
+
+        @objc func handlePinch(_ pinch: UIPinchGestureRecognizer) {
+            switch pinch.state {
+            case .began: preview.onPinch(.began)
+            case .changed: preview.onPinch(.changed(pinch.scale))
+            case .ended, .cancelled, .failed: preview.onPinch(.ended)
             default: break
             }
         }

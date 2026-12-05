@@ -4,16 +4,26 @@ import Foundation
 enum AestheticProfile {
     static let portraitKey = "aesthetic_profile_portrait"
     static let landscapeKey = "aesthetic_profile_landscape"
+    static let foodKey = "aesthetic_profile_food"
 
     static let defaultPortrait = "皮肤白皙通透、绝不发黄发暗，逆光优先提亮人脸，整体自然清透"
     static let defaultLandscape = "画面干净锐利、对比度适中偏高、天空色彩深邃不发灰"
+    static let defaultFood = "色彩温暖诱人、绝不发青发灰、高光柔和、食物纹理清晰锐利"
 
     static func key(for mode: ShootingMode) -> String {
-        mode == .portrait ? portraitKey : landscapeKey
+        switch mode {
+        case .portrait: return portraitKey
+        case .landscape: return landscapeKey
+        case .food: return foodKey
+        }
     }
 
     static func defaultText(for mode: ShootingMode) -> String {
-        mode == .portrait ? defaultPortrait : defaultLandscape
+        switch mode {
+        case .portrait: return defaultPortrait
+        case .landscape: return defaultLandscape
+        case .food: return defaultFood
+        }
     }
 
     /// 当前生效的偏好文本；用户清空输入框时返回 nil。
@@ -192,8 +202,11 @@ final class RetouchMemoryStore: ObservableObject {
     }
 
     /// 「套用上一张」用的记录：优先同场景最近保存的一条，没有则退回全部记录里最近的一条。
+    /// 美食与人像 / 风景互相隔离：美食模式只用美食记录，人像 / 风景也不会拿到美食记录。
     func latest(for mode: ShootingMode) -> RetouchMemoryRecord? {
-        records.last { $0.mode == mode } ?? records.last
+        if let same = records.last(where: { $0.mode == mode }) { return same }
+        guard mode != .food else { return nil }
+        return records.last { $0.mode != .food }
     }
 
     func count(for mode: ShootingMode) -> Int {
