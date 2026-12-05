@@ -14,6 +14,8 @@ struct CameraView: View {
     @State private var silhouette: SilhouetteState?
     /// 全屏双指缩放的实时倍率，松手后归 1。
     @GestureState private var silhouettePinch: CGFloat = 1
+    /// 记录缩放手势的活跃时间，拖拽热区在捏合期间让位。
+    @State private var pinchActivity = PinchActivity()
     @State private var isAnalyzing   = false
     @State private var analysisError: String?
     @State private var personBox: CGRect?
@@ -71,7 +73,8 @@ struct CameraView: View {
                 .ignoresSafeArea()
             focusOverlay
             if shootingMode == .portrait {
-                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch, liveScale: silhouettePinch)
+                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch, liveScale: silhouettePinch,
+                                      pinchActivity: pinchActivity)
                     .ignoresSafeArea()
             } else if let grid = landscapeGrid {
                 CompositionGridOverlay(grid: grid)
@@ -791,8 +794,12 @@ struct CameraView: View {
 
     private var silhouetteMagnification: some Gesture {
         MagnificationGesture()
-            .updating($silhouettePinch) { value, gestureState, _ in gestureState = value }
+            .updating($silhouettePinch) { value, gestureState, _ in
+                gestureState = value
+                pinchActivity.mark()
+            }
             .onEnded { scale in
+                pinchActivity.mark()
                 guard var current = silhouette, !current.isLocked else { return }
                 // 不加动画：实时缩放已经跟手，松手时画面大小不变。
                 current.scale(by: scale)

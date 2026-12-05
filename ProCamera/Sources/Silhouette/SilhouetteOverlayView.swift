@@ -10,6 +10,8 @@ struct SilhouetteOverlayView: View {
     var matchGreen: Bool = false
     /// 全屏双指缩放的实时倍率。
     var liveScale: CGFloat = 1
+    /// 全屏缩放的活跃记录，拖拽热区据此在捏合期间让位。
+    var pinchActivity = PinchActivity()
 
     @State private var dragBase: CGRect?
     @State private var isDragging = false
@@ -49,6 +51,7 @@ struct SilhouetteOverlayView: View {
                     SilhouetteDragHandle(
                         viewSize: geo.size,
                         isEnabled: !s.isLocked,
+                        pinchActivity: pinchActivity,
                         onBegan: beginDrag,
                         onChanged: { drag(by: $0, viewSize: geo.size) },
                         onEnded: endDrag,
@@ -87,8 +90,8 @@ struct SilhouetteOverlayView: View {
     /// `translation` 是相对拖拽起点的归一化位移。
     private func drag(by translation: CGSize, viewSize: CGSize) {
         guard var current = state, !current.isLocked, let base = dragBase else { return }
-        let (x, guideX) = snapped(base.midX + translation.width / viewSize.width, in: viewSize.width)
-        let (y, guideY) = snapped(base.midY + translation.height / viewSize.height, in: viewSize.height)
+        let (x, guideX) = snapped(base.midX + translation.width, in: viewSize.width)
+        let (y, guideY) = snapped(base.midY + translation.height, in: viewSize.height)
         // 吸到新的参考线上时轻震一下。
         if guideX != snappedX {
             snappedX = guideX
@@ -127,12 +130,23 @@ struct SilhouetteOverlayView: View {
     }
 }
 
-/// 剪影的透明拖拽热区。用 UIKit 手势而不是 SwiftUI 的 DragGesture，是因为它只认单指：
-/// 第二根手指落下时拖拽自动失败，把双指交给全屏缩放，捏合时剪影不会跟着手指乱跑。
+/// 记录全屏双指缩放最近一次活跃的时间。拖拽热区据此判断"正在捏合"，捏合期间不再跟随单指移动。
+final class PinchActivity {
+    /// 缩放手势结束后仍视为捏合的时间，给拖拽留出恢复的余地。
+    private let hold: TimeInterval = 0.25
+    private var lastUpdate: TimeInterval = -.infinity
+
+    func mark() { lastUpdate = ProcessInfo.processInfo.systemUptime }
+    var isActive: Bool { ProcessInfo.processInfo.systemUptime - lastUpdate < hold }
+}
+
+/// 剪影的透明拖拽热区。用 UIKit 手势而不是 SwiftUI 的 DragGesture，是因为它可以只认单指：
+/// 拖拽手势在双指捏合期间主动让位，捏合时剪影不会跟着其中一根手指乱跑。
 private struct SilhouetteDragHandle: UIViewRepresentable {
     /// 取景器全屏尺寸，用来把位移换算成 0–1。
     let viewSize: CGSize
     let isEnabled: Bool
+    let pinchActivity: PinchActivity
     let onBegan: () -> Void
     let onChanged: (CGSize) -> Void
     let onEnded: () -> Void
@@ -161,24 +175,35 @@ private struct SilhouetteDragHandle: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var parent: SilhouetteDragHandle
+        /// 捏合让位期间累积的位移，恢复拖拽时从这里重新起算，避免跳变。
+        private var translationBase: CGPoint = .zero
+        private var wasYielding = false
 
         init(parent: SilhouetteDragHandle) { self.parent = parent }
 
         @objc func handlePan(_ pan: UIPanGestureRecognizer) {
-            // 保险起见：只要热区里不止一根手指，就当作捏合，立即结束拖拽。
-            if pan.state == .began || pan.state == .changed, pan.numberOfTouches > 1 {
-                parent.onEnded()
-                return
-            }
             switch pan.state {
             case .began:
+                translationBase = .zero
+                wasYielding = false
                 parent.onBegan()
                 parent.onChanged(.zero)
             case .changed:
                 let translation = pan.translation(in: pan.view)
-                parent.onChanged(CGSize(width: translation.x / parent.viewSize.width,
-                                        height: translation.y / parent.viewSize.height))
+                // 双指捏合进行中（或热区里不止一根手指）：拖拽让位，只记住位移。
+                if parent.pinchActivity.isActive || pan.numberOfTouches > 1 {
+                    wasYielding = true
+                    return
+                }
+                if wasYielding {
+                    wasYielding = false
+                    translationBase = translation
+                    parent.onBegan()
+                }
+                parent.onChanged(CGSize(width: (translation.x - translationBase.x) / parent.viewSize.width,
+                                        height: (translation.y - translationBase.y) / parent.viewSize.height))
             case .ended, .cancelled, .failed:
+                wasYielding = false
                 parent.onEnded()
             default:
                 break
