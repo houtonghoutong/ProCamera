@@ -75,6 +75,14 @@ final class PlacementAPIClient {
     static let shared = PlacementAPIClient()
     private init() {}
 
+    /// 「AI 智能调参」的系统指令：先给 AI 克制权，再让它看图。
+    /// 放在 system 消息里，用户自己填的审美偏好和历史记录（user 消息）都不能把它带偏。
+    private static let retouchSystemPrompt = """
+    当前照片由 iPhone 16 Pro Max 拍摄，原片已具备良好的曝光和 HDR。严禁为了修图而强行大幅调整参数。\
+    如果原片曝光和肤色已经正常，请将大部分参数保持为 0，只针对真正存在的缺陷（如明显逆光、发灰、偏色）\
+    做极轻微的微调（幅度控制在 ±0.15 以内）。绝对禁止把人脸提亮到惨白或丢失皮肤质感。
+    """
+
     private func mockResponse() -> PlacementResponse {
         PlacementResponse(box: [0.25, 0.10, 0.50, 0.80], pose: .fullBody,
                            reason: "黄金比例三分法构图")
@@ -220,11 +228,11 @@ final class PlacementAPIClient {
         保护肤色和高光，只建议曝光与调色，不改变五官、人物形态或画面内容。
         JSON 字段：style（natural、film 或 cinematic），reason（15 字以内简体中文的修图思路），
         以及下列数值参数。所有数值必须为 JSON 数字，未建议调整的参数不要输出该字段：
-        exposure、subject_ev、background_ev（-1 至 1，单位 EV；subject_ev 不超过 +0.25，background_ev 不低于 -0.25）；
-        highlights、shadows、contrast、black_point、warmth、tint、vibrance、saturation、sharpness、clarity、vignette（-1 至 1）；
-        grain（0 至 1）。
-        所有参数都是相对原图的偏移，0 表示不调整。建议轻微调节，克制优先：不要同时大幅提高饱和度与对比度，
-        优先用 vibrance 提色；日光不要无故变暖。
+        exposure（-0.25 至 +0.20，单位 EV）、subject_ev（0 至 +0.18，单位 EV）、background_ev（-1 至 1，单位 EV，不低于 -0.25）；
+        highlights、shadows、contrast、black_point、tint、vibrance、saturation、sharpness、clarity、vignette（-1 至 1）；
+        warmth（-0.08 至 +0.08）；grain（0 至 1）。
+        所有参数都是相对原图的偏移，0 表示不调整。原片没有问题时只返回 style 和 reason，不要为了凑数而调整。
+        不要同时大幅提高饱和度与对比度，优先用 vibrance 提色；日光不要无故变暖。
         """
         if context.isRAW {
             prompt += """
@@ -236,14 +244,14 @@ final class PlacementAPIClient {
         prompt += "\n\n【场景模式】\(context.mode.promptName)。"
         switch context.mode {
         case .portrait:
-            prompt += "以人物为主体，优先保证肤色干净、面部亮度合适，subject_ev 与 background_ev 用于区分人物与背景。"
+            prompt += "以人物为主体，优先保证肤色真实、面部亮度合适，subject_ev 与 background_ev 用于区分人物与背景。"
         case .landscape:
             prompt += "以风景/静物为主体，重点调整全局曝光、对比度与色温；画面中没有明确人物主体时 subject_ev 与 background_ev 返回 0。"
         case .food:
             prompt += "以食物为主体，优先保证色泽温暖诱人、高光柔和不过曝、食物纹理清晰；画面中没有明确人物主体时 subject_ev 与 background_ev 返回 0。"
         }
         if let preference = context.preference {
-            prompt += "\n\n【用户的\(context.mode.promptName)审美偏好】\(preference)\n请在不违背当前画面真实光线的前提下尽量贴合这份偏好。"
+            prompt += "\n\n【用户的\(context.mode.promptName)审美偏好】\(preference)\n请在不违背当前画面真实光线和系统指令的前提下尽量贴合这份偏好。"
         }
         if !context.history.isEmpty {
             let lines = context.history.enumerated().map { "\($0.offset + 1). \($0.element.promptJSON)" }
@@ -253,10 +261,12 @@ final class PlacementAPIClient {
             【用户近期保存的同类成片完整微调参数（最新在前）】
             \(lines.joined(separator: "\n"))
             adjustments 是用户亲手微调后最终保留的非零参数（键名与上面的字段一致），intensity 是基础风格的强度。
+            这些数值可能超出上面的范围，只用来判断用户的偏好方向。
             这些只代表用户的调色习惯，拍摄时的光线与当前照片不同。必须结合当前画面实际的明暗、反差与色温动态换算，不可照搬数值。
             """
         }
-        let content = try await imageResponse(jpeg: jpeg, prompt: prompt, maxTokens: 360)
+        let content = try await imageResponse(jpeg: jpeg, prompt: prompt, maxTokens: 360,
+                                              system: Self.retouchSystemPrompt)
         return try decodeResponse(RetouchTuning.self, from: content)
     }
 
@@ -267,17 +277,17 @@ final class PlacementAPIClient {
         switch context.mode {
         case .portrait:
             style = "natural"
-            values = ["exposure": 0.06, "subject_ev": 0.25, "background_ev": -0.08, "warmth": 0.12,
-                      "contrast": 0.04, "highlights": -0.10, "shadows": 0.08, "vibrance": 0.06]
+            values = ["exposure": 0.04, "subject_ev": 0.10, "background_ev": -0.06, "warmth": 0.05,
+                      "contrast": 0.03, "highlights": -0.08, "shadows": 0.05, "vibrance": 0.05]
         case .landscape:
             style = "natural"
-            values = ["exposure": 0.0, "subject_ev": 0, "background_ev": 0, "warmth": -0.12,
-                      "contrast": 0.15, "highlights": -0.18, "shadows": 0.10, "vibrance": 0.12,
-                      "clarity": 0.10, "vignette": 0.08]
+            values = ["exposure": 0.0, "subject_ev": 0, "background_ev": 0, "warmth": -0.05,
+                      "contrast": 0.10, "highlights": -0.12, "shadows": 0.08, "vibrance": 0.10,
+                      "clarity": 0.08, "vignette": 0.06]
         case .food:
             style = "natural"
-            values = ["exposure": 0.05, "warmth": 0.14, "vibrance": 0.12, "highlights": -0.14,
-                      "shadows": 0.10, "sharpness": 0.12, "clarity": 0.08]
+            values = ["exposure": 0.03, "warmth": 0.07, "vibrance": 0.10, "highlights": -0.10,
+                      "shadows": 0.08, "sharpness": 0.10, "clarity": 0.06]
         }
         if context.isRAW {
             values["luminance_nr"] = 0.3
@@ -304,19 +314,25 @@ final class PlacementAPIClient {
         return "{\"style\":\"\(style)\",\(fields),\"reason\":\"\(reason)\"}"
     }
 
-    private func imageResponse(jpeg: Data, prompt: String, maxTokens: Int) async throws -> String {
+    private func imageResponse(jpeg: Data, prompt: String, maxTokens: Int,
+                               system: String? = nil) async throws -> String {
         let base64 = jpeg.base64EncodedString()
+        var messages: [[String: Any]] = []
+        if let system {
+            messages.append(["role": "system", "content": system])
+        }
+        messages.append([
+            "role": "user",
+            "content": [
+                ["type": "text", "text": prompt],
+                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(base64)"]]
+            ]
+        ])
         let body: [String: Any] = [
             "model": APIConfig.modelName,
             "max_tokens": maxTokens,
             "enable_thinking": false,
-            "messages": [[
-                "role": "user",
-                "content": [
-                    ["type": "text", "text": prompt],
-                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(base64)"]]
-                ]
-            ]]
+            "messages": messages
         ]
 
         // Build URL robustly via URLBuilder (handles trailing slash / full path)

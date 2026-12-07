@@ -6,9 +6,19 @@ enum AestheticProfile {
     static let landscapeKey = "aesthetic_profile_landscape"
     static let foodKey = "aesthetic_profile_food"
 
-    static let defaultPortrait = "皮肤白皙通透、绝不发黄发暗，逆光优先提亮人脸，整体自然清透"
+    static let defaultPortrait = "保留真实红润的肤色质感，绝不过曝惨白，仅在明显逆光时轻微提亮面部"
     static let defaultLandscape = "画面干净锐利、对比度适中偏高、天空色彩深邃不发灰"
     static let defaultFood = "色彩温暖诱人、绝不发青发灰、高光柔和、食物纹理清晰锐利"
+
+    /// V0.7.1 及更早的默认人像文案，「皮肤白皙」会诱导 AI 把脸提得过曝。
+    private static let legacyPortrait = "皮肤白皙通透、绝不发黄发暗，逆光优先提亮人脸，整体自然清透"
+
+    /// 升级时把还停在旧默认文案上的设置换成新默认；用户自己改过的不动。
+    static func migrateLegacyDefaults() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: portraitKey) == legacyPortrait else { return }
+        defaults.set(defaultPortrait, forKey: portraitKey)
+    }
 
     static func key(for mode: ShootingMode) -> String {
         switch mode {

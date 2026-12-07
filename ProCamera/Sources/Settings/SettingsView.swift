@@ -24,7 +24,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var camera: CameraManager
     @Binding var isLevelEnabled: Bool
-    @Binding var opensRetouchAfterCapture: Bool
 
     @State private var baseURL   = APIConfig.baseURL
     @State private var apiKey    = APIConfig.apiKey
@@ -108,7 +107,6 @@ struct SettingsView: View {
 
                 Section(header: Text("取景辅助")) {
                     Toggle("水平仪", isOn: $isLevelEnabled)
-                    Toggle("拍完自动打开精修", isOn: $opensRetouchAfterCapture)
                 }
 
                 Section {

@@ -7,8 +7,6 @@ struct PhotoGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Binding var capturedPhotos: [CapturedPhoto]
-    /// 拍完自动打开精修时直接进入专注精修态；点缩略图进入时是纯净看图态。
-    var startsEditing = false
 
     @State private var access = PHAuthorizationStatus.notDetermined
     @State private var recentPhotos: [CapturedPhoto] = []
@@ -60,6 +58,8 @@ struct PhotoGalleryView: View {
     private var panelEnabled: Bool { retouchMatchesSelection && retouch.canEdit && !isBusy }
     /// 选中照片的精修代理图已经准备好。
     private var hasProxy: Bool { retouchMatchesSelection && retouch.original != nil }
+    /// 精修预览就绪且不在保存中：右下角按钮和照片长按两个对比入口都可用。
+    private var canCompare: Bool { hasProxy && !isBusy }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -112,7 +112,8 @@ struct PhotoGalleryView: View {
         .preferredColorScheme(.dark)
         .overlay(alignment: .top) { toastView }
         .task {
-            stage = startsEditing ? .editing : .viewing
+            // 永远从纯净看图态开始：只有用户自己点「精修」才进入专注精修态。
+            stage = .viewing
             await refresh(requestAccess: true)
         }
         .onChange(of: scenePhase) { _, phase in
@@ -196,23 +197,69 @@ struct PhotoGalleryView: View {
                                  fullResolution: false,
                                  displayOverride: hasProxy ? retouchedDisplayImage : nil,
                                  placeholder: nil,
-                                 onCompare: hasProxy && retouch.recipe.hasEffect ? { isComparing = $0 } : nil)
+                                 onCompare: canCompare ? { isComparing = $0 } : nil)
                     .id(selectedPhoto.id)
             } else {
                 Color.black
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .topLeading) {
-            if isComparing {
+        .overlay(alignment: .top) { originalBadge }
+        .overlay(alignment: .bottomTrailing) { compareButton }
+    }
+
+    /// 按住对比期间在画面顶部居中弹出的小胶囊。位置贴着照片的上边缘：
+    /// 竖构图时照片顶到预览区顶部；横构图时上下留黑，标签仍然落在照片上。
+    @ViewBuilder
+    private var originalBadge: some View {
+        GeometryReader { proxy in
+            if stage == .editing, isComparing {
                 Text("原图")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.75), in: Capsule())
-                    .padding(12)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.62), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+                    .position(x: proxy.size.width / 2, y: originalBadgeCenterY(in: proxy.size))
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
                     .allowsHitTesting(false)
             }
+        }
+        .animation(.spring(response: 0.2, dampingFraction: 0.78), value: isComparing)
+        .allowsHitTesting(false)
+    }
+
+    private func originalBadgeCenterY(in size: CGSize) -> CGFloat {
+        let inset: CGFloat = 10
+        let halfHeight: CGFloat = 12
+        guard let image = retouch.original, image.size.width > 0, image.size.height > 0 else {
+            return inset + halfHeight
+        }
+        let fit = min(size.width / image.size.width, size.height / image.size.height)
+        let top = (size.height - image.size.height * fit) / 2
+        return max(0, top) + inset + halfHeight
+    }
+
+    /// 独立对比入口：按住立刻切到原图，松手切回精修效果。
+    /// 按下 / 松手只是把已缓存的两张图对调，不调用 RetouchSession，所以不触发渲染，也不进撤销栈。
+    @ViewBuilder
+    private var compareButton: some View {
+        if stage == .editing, hasProxy {
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Circle().strokeBorder(.white.opacity(isComparing ? 0.5 : 0.18), lineWidth: 0.5))
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isComparing ? 1 : 0.88))
+            }
+            .frame(width: 44, height: 44)
+            .scaleEffect(isComparing ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.12), value: isComparing)
+            .overlay { PressHoldButton(isEnabled: canCompare) { isComparing = $0 } }
+            .opacity(canCompare ? 1 : 0.4)
+            .padding(12)
         }
     }
 
@@ -836,6 +883,57 @@ private struct GalleryPhotoPage: View {
     }
 }
 
+/// 按住期间持续回调的圆形按钮触摸层：按下立刻回调 true，松手或被系统手势打断时回调 false。
+/// 用 UIKit 的触摸事件而不是 SwiftUI 手势：没有长按识别延迟，按下和松手都在同一帧内生效。
+private struct PressHoldButton: UIViewRepresentable {
+    let isEnabled: Bool
+    let onPress: (Bool) -> Void
+
+    func makeUIView(context: Context) -> PressHoldView {
+        let view = PressHoldView()
+        view.onPress = onPress
+        view.isUserInteractionEnabled = isEnabled
+        return view
+    }
+
+    func updateUIView(_ view: PressHoldView, context: Context) {
+        view.onPress = onPress
+        view.isUserInteractionEnabled = isEnabled
+    }
+}
+
+private final class PressHoldView: UIView {
+    var onPress: ((Bool) -> Void)?
+    private var isHolding = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = "对比原图"
+        accessibilityHint = "按住查看原图，松手恢复精修效果"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isHolding else { return }
+        isHolding = true
+        onPress?(true)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { release() }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { release() }
+
+    private func release() {
+        guard isHolding else { return }
+        isHolding = false
+        onPress?(false)
+    }
+}
+
 private struct ZoomablePhoto: UIViewRepresentable {
     let image: UIImage
     let onCompare: ((Bool) -> Void)?
@@ -848,10 +946,12 @@ private struct ZoomablePhoto: UIViewRepresentable {
     }
 }
 
-private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
+private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let imageView = UIImageView()
     private var fittedViewport = CGSize.zero
     private lazy var compareGesture = UILongPressGestureRecognizer(target: self, action: #selector(compare(_:)))
+    /// 长按对比是否由这个视图触发；另一处入口是右下角按钮，两者共用同一个状态。
+    private var isComparing = false
     var onCompare: ((Bool) -> Void)? {
         didSet { compareGesture.isEnabled = onCompare != nil }
     }
@@ -873,6 +973,7 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
         compareGesture.allowableMovement = 12
         compareGesture.cancelsTouchesInView = false
         compareGesture.isEnabled = false
+        compareGesture.delegate = self
         addGestureRecognizer(compareGesture)
         imageView.contentMode = .scaleAspectFit
         imageView.isAccessibilityElement = true
@@ -907,6 +1008,20 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        // 长按已经生效之后又开始了双指缩放：立刻回到精修效果。
+        endCompare()
+    }
+
+    /// 只有单指长按才触发对比：两根手指同时落在画面上，或双指缩放已经在进行时都不触发，
+    /// 避免捏合缩放时误切到原图。
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === compareGesture else { return true }
+        if gestureRecognizer.numberOfTouches > 1 { return false }
+        if let pinch = pinchGestureRecognizer, pinch.state == .began || pinch.state == .changed { return false }
+        return true
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImage()
         let canPan = zoomScale > minimumZoomScale + 0.01
@@ -933,9 +1048,18 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate {
 
     @objc private func compare(_ gesture: UILongPressGestureRecognizer) {
         switch gesture.state {
-        case .began: onCompare?(true)
-        case .ended, .cancelled, .failed: onCompare?(false)
+        case .began:
+            isComparing = true
+            onCompare?(true)
+        case .ended, .cancelled, .failed:
+            endCompare()
         default: break
         }
+    }
+
+    private func endCompare() {
+        guard isComparing else { return }
+        isComparing = false
+        onCompare?(false)
     }
 }

@@ -49,8 +49,6 @@ struct CameraView: View {
     @State private var shutterSequence = 0
     @State private var capturedPhotos: [CapturedPhoto] = []
     @State private var showGallery = false
-    /// 这次打开回看是否直接进精修：点缩略图是纯净看图态，拍完自动打开精修时是精修态。
-    @State private var galleryStartsEditing = false
 
     // Focus overlay
     @State private var focusPoint: CGPoint?
@@ -67,7 +65,6 @@ struct CameraView: View {
     @State private var lastSampleBuffer: CMSampleBuffer?
 
     @AppStorage("isLevelEnabled") private var isLevelEnabled = true
-    @AppStorage("opensRetouchAfterCapture") private var opensRetouchAfterCapture = false
 
     var body: some View {
         ZStack {
@@ -108,11 +105,10 @@ struct CameraView: View {
             shutterHaptic.prepare()
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(camera: camera, isLevelEnabled: $isLevelEnabled,
-                         opensRetouchAfterCapture: $opensRetouchAfterCapture)
+            SettingsView(camera: camera, isLevelEnabled: $isLevelEnabled)
         }
         .fullScreenCover(isPresented: $showGallery) {
-            PhotoGalleryView(capturedPhotos: $capturedPhotos, startsEditing: galleryStartsEditing)
+            PhotoGalleryView(capturedPhotos: $capturedPhotos)
         }
     }
 
@@ -311,10 +307,7 @@ struct CameraView: View {
     }
 
     private var galleryButton: some View {
-        Button(action: {
-            galleryStartsEditing = false
-            showGallery = true
-        }) {
+        Button(action: { showGallery = true }) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.14))
                 if let image = capturedPhotos.last?.thumbnail {
@@ -847,11 +840,9 @@ struct CameraView: View {
             do {
                 let photo = try await camera.capturePhoto()
                 PhotoModeStore.set(mode, for: photo.id, lens: camera.zoomLabel)
+                // 拍完只更新左下角缩略图，不弹任何页面：连续换角度拍照不能被打断。
+                // 想看图时由用户自己点缩略图进入纯净看图态。
                 withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }
-                if opensRetouchAfterCapture, !showSettings, scenePhase == .active {
-                    galleryStartsEditing = true
-                    showGallery = true
-                }
             } catch {
                 let details = error as NSError
                 captureError = "拍照失败：\(details.localizedDescription)"

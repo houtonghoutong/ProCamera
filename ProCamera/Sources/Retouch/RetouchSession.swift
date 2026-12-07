@@ -401,7 +401,7 @@ final class RetouchSession: ObservableObject {
                     }
                 }
                 self.recipe = RetouchRecipe(style: tuning.style, strength: RetouchRecipe.defaultStrength,
-                                            adjustments: RetouchSafety.clamp(adjustments),
+                                            adjustments: RetouchSafety.clampAI(adjustments),
                                             aiReason: tuning.reason)
                 self.touched = Set(self.recipe.adjustments.nonZero.keys)
                 self.edited = nil

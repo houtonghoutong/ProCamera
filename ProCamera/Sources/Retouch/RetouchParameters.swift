@@ -157,12 +157,18 @@ enum RetouchParameter: String, CaseIterable, Codable, CodingKey, Identifiable, S
     }
 }
 
-/// AI 与预设（快捷模板、历史配方）允许触及的人像局部调光边界。
-/// 人物和背景的明暗差再大就容易出现廉价的假 HDR 感，所以自动来源一律收在这个范围内；
-/// 用户自己拖动微调滑块时不受限制。
+/// 自动来源允许触及的参数边界。用户自己拖动微调滑块时不受限制。
 enum RetouchSafety {
+    /// 预设（快捷模板、历史配方）：人物和背景的明暗差再大就容易出现廉价的假 HDR 感。
     static let subjectEV: ClosedRange<Double> = -1...0.25
     static let backgroundEV: ClosedRange<Double> = -0.25...1
+
+    /// 「AI 智能调参」返回值的硬边界。原片曝光和肤色正常时 AI 应该几乎不动参数，
+    /// 超过这些范围的返回值一律钳回来，避免人脸被提得惨白、肤色被带偏。
+    /// 色温在界面上按百分比显示，±8 即 ±0.08。
+    static let aiExposure: ClosedRange<Double> = -0.25...0.20
+    static let aiSubjectEV: ClosedRange<Double> = 0...0.18
+    static let aiWarmth: ClosedRange<Double> = -0.08...0.08
 
     static func clamp(_ parameter: RetouchParameter, _ value: Double) -> Double {
         switch parameter {
@@ -177,6 +183,27 @@ enum RetouchSafety {
         var result = RetouchAdjustments()
         for (parameter, value) in adjustments.nonZero {
             result[parameter] = clamp(parameter, value)
+        }
+        return result
+    }
+
+    static func clampAI(_ parameter: RetouchParameter, _ value: Double) -> Double {
+        let range: ClosedRange<Double>
+        switch parameter {
+        case .exposure: range = aiExposure
+        case .subjectEV: range = aiSubjectEV
+        case .warmth: range = aiWarmth
+        case .backgroundEV: range = backgroundEV
+        default: return parameter.clamped(value)
+        }
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+
+    /// 把 AI 返回的一组参数收进硬边界。
+    static func clampAI(_ adjustments: RetouchAdjustments) -> RetouchAdjustments {
+        var result = RetouchAdjustments()
+        for (parameter, value) in adjustments.nonZero {
+            result[parameter] = clampAI(parameter, value)
         }
         return result
     }

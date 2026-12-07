@@ -20,8 +20,8 @@ enum RetouchStyle: String, CaseIterable, Sendable {
 
 /// 一张照片当前的精修配方：基础风格（按强度混合）+ 叠加在其上的全参数微调。
 struct RetouchRecipe: Equatable, Sendable {
-    /// 风格与 AI 调参的默认总强度。75% 时一眼就能看出被修过，45% 保留质感又几乎看不出痕迹。
-    static let defaultStrength = 0.45
+    /// 风格与 AI 调参的默认总强度。75% 时一眼就能看出被修过；35% 只留一点方向感，原片的质感都在。
+    static let defaultStrength = 0.35
 
     var style: RetouchStyle = .natural
     var strength: Double = RetouchRecipe.defaultStrength
