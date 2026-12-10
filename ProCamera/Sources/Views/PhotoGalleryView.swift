@@ -14,7 +14,7 @@ struct PhotoGalleryView: View {
     @State private var shareFile: TemporaryPhotoFile?
     @State private var isWorking = false
     @State private var errorMessage: String?
-    @State private var isComparing = false
+    @StateObject private var compare = CompareController()
     @State private var stage: Stage = .viewing
     @State private var retouchTab: RetouchTab = .smart
     @State private var fineTuneSelection: RetouchParameter?
@@ -127,12 +127,12 @@ struct PhotoGalleryView: View {
             toastTask?.cancel()
         }
         .onChange(of: selection) { _, _ in
-            isComparing = false
+            compare.cancel()
             errorMessage = nil
             fineTuneSelection = nil
         }
         .onChange(of: retouch.recipe.hasEffect) { _, hasEffect in
-            if !hasEffect { isComparing = false }
+            if !hasEffect { compare.cancel() }
         }
         .onChange(of: retouch.isTuning) { _, tuning in
             // AI 调参完成后切到微调页，让用户直接看到每个滑块停在哪里。
@@ -196,8 +196,11 @@ struct PhotoGalleryView: View {
                                  shouldLoad: canRead && !hasProxy,
                                  fullResolution: false,
                                  displayOverride: hasProxy ? retouchedDisplayImage : nil,
+                                 original: retouch.original,
+                                 edited: retouch.edited,
+                                 compare: compare,
                                  placeholder: nil,
-                                 onCompare: canCompare ? { isComparing = $0 } : nil)
+                                 onCompare: canCompare ? { compare.set($0) } : nil)
                     .id(selectedPhoto.id)
             } else {
                 Color.black
@@ -213,7 +216,7 @@ struct PhotoGalleryView: View {
     @ViewBuilder
     private var originalBadge: some View {
         GeometryReader { proxy in
-            if stage == .editing, isComparing {
+            if stage == .editing, compare.isComparing {
                 Text("原图")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
@@ -226,7 +229,7 @@ struct PhotoGalleryView: View {
                     .allowsHitTesting(false)
             }
         }
-        .animation(.spring(response: 0.2, dampingFraction: 0.78), value: isComparing)
+        .animation(.spring(response: 0.2, dampingFraction: 0.78), value: compare.isComparing)
         .allowsHitTesting(false)
     }
 
@@ -249,15 +252,15 @@ struct PhotoGalleryView: View {
             ZStack {
                 Circle()
                     .fill(.ultraThinMaterial)
-                    .overlay(Circle().strokeBorder(.white.opacity(isComparing ? 0.5 : 0.18), lineWidth: 0.5))
+                    .overlay(Circle().strokeBorder(.white.opacity(compare.isComparing ? 0.5 : 0.18), lineWidth: 0.5))
                 Image(systemName: "rectangle.on.rectangle")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(isComparing ? 1 : 0.88))
+                    .foregroundStyle(.white.opacity(compare.isComparing ? 1 : 0.88))
             }
             .frame(width: 44, height: 44)
-            .scaleEffect(isComparing ? 0.92 : 1)
-            .animation(.easeOut(duration: 0.12), value: isComparing)
-            .overlay { PressHoldButton(isEnabled: canCompare) { isComparing = $0 } }
+            .scaleEffect(compare.isComparing ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.12), value: compare.isComparing)
+            .overlay { PressHoldButton(isEnabled: canCompare) { compare.set($0) } }
             .opacity(canCompare ? 1 : 0.4)
             .padding(12)
         }
@@ -273,6 +276,9 @@ struct PhotoGalleryView: View {
                                  shouldLoad: canRead && isSelected,
                                  fullResolution: !selectedIsRAW,
                                  displayOverride: nil,
+                                 original: nil,
+                                 edited: nil,
+                                 compare: nil,
                                  placeholder: isSelected && hasProxy ? retouch.original : nil,
                                  onCompare: nil)
                     .tag(Optional(photo.id))
@@ -283,7 +289,7 @@ struct PhotoGalleryView: View {
     }
 
     private var retouchedDisplayImage: UIImage? {
-        isComparing || !retouch.recipe.hasEffect ? retouch.original : (retouch.edited ?? retouch.original)
+        compare.isComparing || !retouch.recipe.hasEffect ? retouch.original : (retouch.edited ?? retouch.original)
     }
 
     private var viewingToolbar: some View {
@@ -628,7 +634,7 @@ struct PhotoGalleryView: View {
     private func exitEditing() {
         // 离开精修态就不再需要预览渲染和进行中的 AI 请求。
         retouch.stopPreviewWork()
-        isComparing = false
+        compare.cancel()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { stage = .viewing }
     }
 
@@ -639,7 +645,7 @@ struct PhotoGalleryView: View {
 
     private func save() {
         guard retouchMatchesSelection, retouch.canSave, !isBusy else { return }
-        isComparing = false
+        compare.cancel()
         Task { await performSave() }
     }
 
@@ -811,6 +817,10 @@ private struct GalleryPhotoPage: View {
     let shouldLoad: Bool
     let fullResolution: Bool
     let displayOverride: UIImage?
+    /// 按住对比时直接换上的两张缓存图，以及负责换图的控制器。
+    let original: UIImage?
+    let edited: UIImage?
+    let compare: CompareController?
     /// 原图还在加载时先显示的预览图，避免切回看图态时黑一下。
     let placeholder: UIImage?
     let onCompare: ((Bool) -> Void)?
@@ -823,7 +833,8 @@ private struct GalleryPhotoPage: View {
     var body: some View {
         ZStack {
             if let displayImage = displayOverride ?? image ?? placeholder ?? photo.thumbnail.map({ UIImage(cgImage: $0) }) {
-                ZoomablePhoto(image: displayImage, onCompare: onCompare)
+                ZoomablePhoto(image: displayImage, original: original, edited: edited, compare: compare,
+                              onCompare: onCompare)
             } else if loadFailed {
                 Text("无法读取这张照片").foregroundStyle(.secondary)
             } else if shouldLoad {
@@ -883,6 +894,27 @@ private struct GalleryPhotoPage: View {
     }
 }
 
+/// 「按住对比原图」的唯一状态入口。右下角按钮和照片长按都走这里：
+/// 先在触摸事件里把缓存图换好（同步，不等 SwiftUI 的更新周期），再发布状态，让「原图」标签和按钮外观跟上。
+@MainActor
+private final class CompareController: ObservableObject {
+    @Published private(set) var isComparing = false
+    /// 当前精修预览的滚动视图，由 `ZoomablePhoto` 在更新时登记。
+    weak var scrollView: PhotoZoomScrollView?
+
+    func set(_ comparing: Bool) {
+        scrollView?.showOriginal(comparing)
+        guard isComparing != comparing else { return }
+        isComparing = comparing
+    }
+
+    /// 不是按住触发的取消（换照片、离开精修、保存、画面回到原图）：只需要收起标签。
+    func cancel() {
+        guard isComparing else { return }
+        isComparing = false
+    }
+}
+
 /// 按住期间持续回调的圆形按钮触摸层：按下立刻回调 true，松手或被系统手势打断时回调 false。
 /// 用 UIKit 的触摸事件而不是 SwiftUI 手势：没有长按识别延迟，按下和松手都在同一帧内生效。
 private struct PressHoldButton: UIViewRepresentable {
@@ -936,13 +968,19 @@ private final class PressHoldView: UIView {
 
 private struct ZoomablePhoto: UIViewRepresentable {
     let image: UIImage
+    let original: UIImage?
+    let edited: UIImage?
+    let compare: CompareController?
     let onCompare: ((Bool) -> Void)?
 
     func makeUIView(context: Context) -> PhotoZoomScrollView { PhotoZoomScrollView() }
 
     func updateUIView(_ view: PhotoZoomScrollView, context: Context) {
+        view.original = original
+        view.edited = edited
         view.display(image)
         view.onCompare = onCompare
+        compare?.scrollView = view
     }
 }
 
@@ -952,6 +990,9 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIG
     private lazy var compareGesture = UILongPressGestureRecognizer(target: self, action: #selector(compare(_:)))
     /// 长按对比是否由这个视图触发；另一处入口是右下角按钮，两者共用同一个状态。
     private var isComparing = false
+    /// 按住对比时直接换上的两张缓存图：原图代理图和当前精修结果。
+    var original: UIImage?
+    var edited: UIImage?
     var onCompare: ((Bool) -> Void)? {
         didSet { compareGesture.isEnabled = onCompare != nil }
     }
@@ -982,6 +1023,12 @@ private final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIG
     }
 
     required init?(coder: NSCoder) { nil }
+
+    /// 按住对比：直接换上另一张缓存图。调用方在触摸事件里同步调用，不经过 SwiftUI 的更新周期。
+    func showOriginal(_ show: Bool) {
+        guard let target = show ? original : (edited ?? original) else { return }
+        display(target)
+    }
 
     func display(_ image: UIImage) {
         guard imageView.image !== image else { return }
