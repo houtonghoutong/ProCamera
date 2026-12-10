@@ -57,7 +57,8 @@ private enum CameraError: LocalizedError {
 }
 
 // MARK: - CameraManager
-final class CameraManager: NSObject, ObservableObject {
+// 所有可变的会话状态都只在 sessionQueue 上读写，发布给界面的属性都切回主线程赋值。
+final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     let session = AVCaptureSession()
 
@@ -92,12 +93,30 @@ final class CameraManager: NSObject, ObservableObject {
         useProRAW && !supportsProRAW ? "当前焦段不支持 ProRAW，已自动使用 HEIF" : nil
     }
 
+    /// 每一帧取景画面（已旋转为竖向、与预览同向）。在视频队列上回调，必须在 `setup()` 之前设置。
     var videoSampleHandler: ((CMSampleBuffer) -> Void)?
+
+    /// 取景截图请求：下一帧到来时在视频队列上转换，超时未到帧则返回 nil。
+    private let snapshotRequests = OSAllocatedUnfairLock(initialState: [SnapshotRequest]())
+    private struct SnapshotRequest {
+        let id: UUID
+        let viewAspect: CGFloat
+        let continuation: CheckedContinuation<CGImage?, Never>
+    }
+    private let snapshotContext = CIContext(options: [.cacheIntermediates: false])
+    /// 曝光诊断的上一次刷新时间（视频队列）。逐帧刷新会让整个取景界面每秒重绘几十次。
+    private var lastDiagnosticsRefresh: TimeInterval = 0
+    /// 跟随设备姿态给出照片的水平方向；横拿手机拍出来的照片也是正的。
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    /// 打开回看页时暂停取景，避免相机和视觉检测在后台持续发热耗电。
+    private var isPaused = false
 
     private struct PendingCapture {
         let id: Int64
         let isProRAW: Bool
         let continuation: CheckedContinuation<CapturedPhoto, Error>
+        /// 传感器这一张拍完、可以按下一次快门时回调（主线程）。之后写入相册在后台继续。
+        let onReadyForNextShot: @MainActor @Sendable () -> Void
         var photo: Result<(data: Data, isRaw: Bool), Error>?
     }
 
@@ -129,6 +148,7 @@ final class CameraManager: NSObject, ObservableObject {
                     self.refreshPhotoOutputFormatsIfNeeded()
                     self.observeSessionErrors()
                     self.session.startRunning()
+                    self.preparePhotoSettings()
                     self.publishConfiguration()
                 } catch {
                     DispatchQueue.main.async { self.diagnostics.sessionError = error.localizedDescription }
@@ -159,6 +179,30 @@ final class CameraManager: NSObject, ObservableObject {
         session.addOutput(photoOutput)
         photoOutput.maxPhotoQualityPrioritization = .quality
         applyPhotoOutputFormats()
+        inputDidChange()
+    }
+
+    /// 输入换了之后（连接会被重建）：视频帧重新转成竖向，照片方向改跟新镜头，并提前备好拍照资源。
+    private func inputDidChange() {
+        if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
+            // 竖向取景：视频帧和预览同向，Vision 检测、AI 截图的坐标才能直接对上屏幕。
+            connection.videoRotationAngle = 90
+        }
+        if let device = currentDeviceOnSessionQueue() {
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        }
+    }
+
+    /// 提前为 HEIF 和 ProRAW 两种拍摄分配资源。不准备的话，换镜头后头一两秒内按快门，
+    /// 拍照管线可能还没就绪，照片会掉到低分辨率或明显变慢。
+    private func preparePhotoSettings() {
+        guard session.isRunning else { return }
+        var prepared: [AVCapturePhotoSettings] = []
+        if let heif = try? buildPhotoSettings(wantsProRAW: false, forPreparation: true) { prepared.append(heif) }
+        if photoOutput.isAppleProRAWSupported,
+           let raw = try? buildPhotoSettings(wantsProRAW: true, forPreparation: true) { prepared.append(raw) }
+        guard !prepared.isEmpty else { return }
+        photoOutput.setPreparedPhotoSettingsArray(prepared, completionHandler: nil)
     }
 
     // MARK: - Input switching (sessionQueue)
@@ -222,6 +266,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
         attachedLens = lens
         refreshPhotoOutputFormatsIfNeeded()
+        inputDidChange()
+        preparePhotoSettings()
         publishConfiguration()
     }
 
@@ -242,6 +288,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
         attachedLens = nil
         refreshPhotoOutputFormatsIfNeeded()
+        inputDidChange()
+        preparePhotoSettings()
         publishConfiguration()
     }
 
@@ -306,8 +354,9 @@ final class CameraManager: NSObject, ObservableObject {
             // 虚拟设备上先平滑变焦到目标倍率，再换成物理镜头。
             self.applyZoom(lens.zoom, animated: true)
             self.sessionQueue.asyncAfter(deadline: .now() + 0.4) {
-                // 捏合已经开始或拍照还没结束：先不换。
-                guard self.pinchBase == nil, self.pendingCapture == nil, self.inputIsVirtualDevice else { return }
+                // 捏合已经开始：用户接管了变焦，不再换。
+                guard self.pinchBase == nil, self.inputIsVirtualDevice else { return }
+                // attachPhysical 在拍照进行中会记下目标，等这一张拍完再换，不会停在 12MP 的虚拟设备上。
                 self.attachPhysical(lens)
             }
         }
@@ -455,17 +504,17 @@ final class CameraManager: NSObject, ObservableObject {
         return "\(Int(mm.rounded()))mm (等效)"
     }
 
-    func updateExposureDiagnostics() {
+    /// 刷新 ISO 和快门读数。值没有变化时不发布，避免取景界面无谓重绘。
+    private func updateExposureDiagnostics() {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDeviceOnSessionQueue() else { return }
-            let iso = Int(device.iso)
-            let shutter = device.exposureDuration
-            let shutterStr = shutter.seconds < 1
-                ? "1/\(Int(1.0 / shutter.seconds))s"
-                : String(format: "%.1fs", shutter.seconds)
+            let iso = "ISO \(Int(device.iso))"
+            let seconds = device.exposureDuration.seconds
+            guard seconds.isFinite, seconds > 0 else { return }
+            let shutter = seconds < 1 ? "1/\(Int((1.0 / seconds).rounded()))s" : String(format: "%.1fs", seconds)
             DispatchQueue.main.async {
-                self.diagnostics.iso = "ISO \(iso)"
-                self.diagnostics.shutterSpeed = shutterStr
+                if self.diagnostics.iso != iso { self.diagnostics.iso = iso }
+                if self.diagnostics.shutterSpeed != shutter { self.diagnostics.shutterSpeed = shutter }
             }
         }
     }
@@ -514,8 +563,10 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Capture photo
+    /// 拍一张照片并写入相册，返回相册里的标识和缩略图。
+    /// `onReadyForNextShot` 在传感器拍完时就回调，写相册不再挡住下一次快门。
     @MainActor
-    func capturePhoto() async throws -> CapturedPhoto {
+    func capturePhoto(onReadyForNextShot: @escaping @MainActor @Sendable () -> Void = {}) async throws -> CapturedPhoto {
         let wantsProRAW = useProRAW
         return try await withCheckedThrowingContinuation { continuation in
             sessionQueue.async {
@@ -525,9 +576,16 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 do {
                     let settings = try self.buildPhotoSettings(wantsProRAW: wantsProRAW)
+                    // 照片方向跟随手机实际姿态（相对地平线），横拿拍的风景也是正的。
+                    if let coordinator = self.rotationCoordinator,
+                       let connection = self.photoOutput.connection(with: .video) {
+                        let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+                        if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+                    }
                     self.pendingCapture = PendingCapture(id: settings.uniqueID,
                                                          isProRAW: settings.rawPhotoPixelFormatType != 0,
-                                                         continuation: continuation)
+                                                         continuation: continuation,
+                                                         onReadyForNextShot: onReadyForNextShot)
                     if #available(iOS 18.0, *), self.photoOutput.isShutterSoundSuppressionSupported {
                         settings.isShutterSoundSuppressionEnabled = true
                         DispatchQueue.main.async { AudioServicesPlaySystemSound(1108) }
@@ -540,9 +598,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func buildPhotoSettings(wantsProRAW: Bool) throws -> AVCapturePhotoSettings {
-        guard session.isRunning, !session.isInterrupted,
-              let connection = photoOutput.connection(with: .video), connection.isActive,
+    private func buildPhotoSettings(wantsProRAW: Bool, forPreparation: Bool = false) throws -> AVCapturePhotoSettings {
+        guard session.isRunning, forPreparation || !session.isInterrupted,
+              let connection = photoOutput.connection(with: .video), forPreparation || connection.isActive,
               let device = currentDeviceOnSessionQueue() else { throw CameraError.cameraNotReady }
 
         let outputLimit = photoOutput.maxPhotoDimensions
@@ -611,12 +669,13 @@ final class CameraManager: NSObject, ObservableObject {
         // Attempt recovery for media-services-reset errors
         if error.code == .mediaServicesWereReset {
             sessionQueue.async { [weak self] in
-                self?.session.startRunning()
+                guard let self, !self.isPaused else { return }
+                self.session.startRunning()
             }
         } else {
             sessionQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self else { return }
-                if !self.session.isRunning { self.session.startRunning() }
+                if !self.isPaused && !self.session.isRunning { self.session.startRunning() }
                 DispatchQueue.main.async { self.diagnostics.sessionError = nil }
             }
         }
@@ -640,9 +699,81 @@ final class CameraManager: NSObject, ObservableObject {
     @objc private func handleSessionInterruptionEnded(_ note: Notification) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if !self.session.isRunning { self.session.startRunning() }
+            if !self.isPaused && !self.session.isRunning { self.session.startRunning() }
         }
         DispatchQueue.main.async { self.diagnostics.sessionError = nil }
+    }
+
+    // MARK: - Pause / resume
+    /// 回看页全屏盖住取景器时暂停会话；拍照进行中先拍完再停。
+    func pause() {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isPaused, self.session.outputs.contains(self.photoOutput) else { return }
+            self.isPaused = true
+            guard self.pendingCapture == nil else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    func resume() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isPaused else { return }
+            self.isPaused = false
+            guard self.session.outputs.contains(self.photoOutput), !self.session.isRunning else { return }
+            self.session.startRunning()
+            self.preparePhotoSettings()
+        }
+    }
+
+    // MARK: - Viewfinder snapshot for AI
+    /// 取下一帧取景画面，裁到屏幕上实际可见的区域（预览是铺满裁切的），长边缩到 768 px。
+    /// 这样 AI 返回的归一化坐标就是屏幕坐标，剪影能画在 AI 指的位置上。
+    func previewSnapshot(viewAspect: CGFloat) async -> CGImage? {
+        let id = UUID()
+        return await withCheckedContinuation { continuation in
+            snapshotRequests.withLock {
+                $0.append(SnapshotRequest(id: id, viewAspect: viewAspect, continuation: continuation))
+            }
+            // 会话没在出帧时（被打断、暂停）不能一直等。
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                let expired = self.snapshotRequests.withLock { requests -> SnapshotRequest? in
+                    guard let index = requests.firstIndex(where: { $0.id == id }) else { return nil }
+                    return requests.remove(at: index)
+                }
+                expired?.continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    private func fulfilSnapshots(with sampleBuffer: CMSampleBuffer) {
+        let requests = snapshotRequests.withLock { pending -> [SnapshotRequest] in
+            defer { pending.removeAll() }
+            return pending
+        }
+        guard !requests.isEmpty else { return }
+        let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        for request in requests {
+            let image = pixelBuffer.flatMap { makeSnapshot(from: $0, viewAspect: request.viewAspect) }
+            request.continuation.resume(returning: image)
+        }
+    }
+
+    private func makeSnapshot(from pixelBuffer: CVPixelBuffer, viewAspect: CGFloat) -> CGImage? {
+        let frame = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = frame.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let visible = ViewfinderGeometry.visibleRegion(frameAspect: extent.width / extent.height,
+                                                       viewAspect: viewAspect)
+        // 居中裁切，上下 / 左右对称，所以不用关心 Core Image 的左下角原点。
+        let crop = CGRect(x: extent.minX + visible.minX * extent.width,
+                          y: extent.minY + visible.minY * extent.height,
+                          width: visible.width * extent.width,
+                          height: visible.height * extent.height).integral
+        let cropped = frame.cropped(to: crop)
+        let scale = min(1, 768 / max(crop.width, crop.height))
+        let scaled = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return snapshotContext.createCGImage(scaled, from: scaled.extent.integral)
     }
 }
 
@@ -651,8 +782,13 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        fulfilSnapshots(with: sampleBuffer)
         videoSampleHandler?(sampleBuffer)
-        updateExposureDiagnostics()
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastDiagnosticsRefresh >= 0.25 {
+            lastDiagnosticsRefresh = now
+            updateExposureDiagnostics()
+        }
     }
 }
 
@@ -691,7 +827,9 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     private func finishCapture(id: Int64, error: Error?) {
         guard let capture = pendingCapture, capture.id == id else { return }
         pendingCapture = nil
+        DispatchQueue.main.async { capture.onReadyForNextShot() }
         defer {
+            if isPaused { session.stopRunning() }
             if let lens = pendingLens {
                 pendingLens = nil
                 attachPhysical(lens)

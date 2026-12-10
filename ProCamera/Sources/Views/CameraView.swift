@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import UIKit
 import CoreMedia
+import Photos
 
 @MainActor
 struct CameraView: View {
@@ -45,9 +46,13 @@ struct CameraView: View {
     @State private var showSettings        = false
     @State private var diagExpanded        = false
     @State private var captureError: String?
-    @State private var isCapturingPhoto = false
+    /// 正在占用传感器的那一次拍摄；写入相册不算在内。
+    @State private var activeCapture: UUID?
+    private var isCapturingPhoto: Bool { activeCapture != nil }
     @State private var shutterSequence = 0
     @State private var capturedPhotos: [CapturedPhoto] = []
+    /// 本次还没拍照时，左下角显示相册里最新一张的缩略图。
+    @State private var libraryThumbnail: CGImage?
     @State private var showGallery = false
 
     // Focus overlay
@@ -61,8 +66,8 @@ struct CameraView: View {
     private let lensSwitchHaptic = UIImpactFeedbackGenerator(style: .soft)
     @State private var shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
 
-    // Latest video frame — used for the API snapshot (never used for final photo)
-    @State private var lastSampleBuffer: CMSampleBuffer?
+    /// 取景区（全屏预览）的尺寸，用来把视频帧坐标换算到屏幕上。
+    @State private var viewportSize: CGSize = .zero
 
     @AppStorage("isLevelEnabled") private var isLevelEnabled = true
 
@@ -85,7 +90,7 @@ struct CameraView: View {
                     .ignoresSafeArea()
                     .transition(.opacity)
             }
-            ViewfinderLevel(isEnabled: isLevelEnabled, isInForeground: scenePhase == .active)
+            ViewfinderLevel(isEnabled: isLevelEnabled, isInForeground: scenePhase == .active && !showGallery)
                 .zIndex(1)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
@@ -98,10 +103,32 @@ struct CameraView: View {
             }
             .zIndex(3)
         }
-        .task { await camera.setup() }
-        .onChange(of: shootingMode) { _, _ in resetGuidesForModeChange() }
-        .onAppear {
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { viewportSize = geo.size }
+                    .onChange(of: geo.size) { _, size in viewportSize = size }
+            }
+            .ignoresSafeArea()
+        }
+        .task {
+            // 先接好逐帧回调，再启动会话。
             wireVisionTracker()
+            await camera.setup()
+            libraryThumbnail = await Self.latestLibraryThumbnail()
+        }
+        .onChange(of: shootingMode) { _, _ in resetGuidesForModeChange() }
+        .onChange(of: trackerConfiguration) { _, _ in configureTracker() }
+        .onChange(of: showGallery) { _, showing in
+            // 回看页全屏盖住取景器：暂停相机，回来再继续。
+            if showing { camera.pause() } else {
+                camera.resume()
+                // 回看页里可能删了照片或存了成片，左下角跟着更新。
+                Task { libraryThumbnail = await Self.latestLibraryThumbnail() }
+            }
+        }
+        .onAppear {
+            configureTracker()
             shutterHaptic.prepare()
         }
         .sheet(isPresented: $showSettings) {
@@ -310,7 +337,7 @@ struct CameraView: View {
         Button(action: { showGallery = true }) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.14))
-                if let image = capturedPhotos.last?.thumbnail {
+                if let image = capturedPhotos.last?.thumbnail ?? libraryThumbnail {
                     Image(decorative: image, scale: 1)
                         .resizable().scaledToFill()
                         .transition(.opacity)
@@ -532,12 +559,38 @@ struct CameraView: View {
     }
 
     // MARK: - Wire video tracker
+    /// 只有人像模式下剪影已锁定、取景器在前台时才需要逐帧判断对齐。
+    private struct TrackerConfiguration: Equatable {
+        var isEnabled: Bool
+        var pose: PoseType
+        var viewAspect: CGFloat
+    }
+
+    private var trackerConfiguration: TrackerConfiguration {
+        TrackerConfiguration(
+            isEnabled: shootingMode == .portrait && silhouette?.isLocked == true && !showGallery,
+            pose: silhouette?.pose ?? .fullBody,
+            viewAspect: viewAspect)
+    }
+
+    private var viewAspect: CGFloat {
+        viewportSize.height > 0 ? viewportSize.width / viewportSize.height : 9.0 / 19.5
+    }
+
+    private func configureTracker() {
+        let configuration = trackerConfiguration
+        tracker.configure(isEnabled: configuration.isEnabled, pose: configuration.pose,
+                          viewAspect: configuration.viewAspect)
+        if !configuration.isEnabled {
+            personBox = nil
+            faceBox = nil
+            if isMatch { withAnimation(.easeInOut(duration: 0.2)) { isMatch = false } }
+        }
+    }
+
     private func wireVisionTracker() {
         camera.videoSampleHandler = { [weak tracker] buffer in
-            guard let tracker else { return }
-            // Store latest frame for API snapshot (analysis only, never used as final photo)
-            Task { @MainActor in self.lastSampleBuffer = buffer }
-            tracker.processBuffer(buffer)
+            tracker?.processBuffer(buffer)
         }
         tracker.onDetection = { [self] detection in
             guard shootingMode == .portrait, let target = silhouette, target.isLocked else { return }
@@ -591,8 +644,7 @@ struct CameraView: View {
                 personBox = nil
             }
             do {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                let image = capturePreviewSnapshot()
+                let image = try await viewfinderSnapshot()
                 let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.nearestLens?.id ?? "1x")
                 // 请求期间切换了拍摄模式，结果作废。
                 guard generation == analysisGeneration else { return }
@@ -658,8 +710,7 @@ struct CameraView: View {
         Task {
             defer { isAnalyzing = false }
             do {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                let image = capturePreviewSnapshot()
+                let image = try await viewfinderSnapshot()
                 let result = mode == .food
                     ? try await PlacementAPIClient.shared.requestFood(
                         image: image, currentLens: currentID, availableLenses: available)
@@ -810,36 +861,54 @@ struct CameraView: View {
     }
 
     // MARK: - Preview snapshot for API
-    private func capturePreviewSnapshot() -> UIImage {
-        if let buffer = lastSampleBuffer,
-           let pixelBuffer = CMSampleBufferGetImageBuffer(buffer) {
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-            let context = CIContext()
-            let longEdge = max(ciImage.extent.width, ciImage.extent.height)
-            let scale = min(1.0, 768.0 / longEdge)
-            let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            if let cg = context.createCGImage(scaled, from: scaled.extent) {
-                return UIImage(cgImage: cg)
+    /// 发给 AI 的取景截图：只截屏幕上看得见的部分，AI 给出的坐标就是屏幕坐标。
+    /// 只用于构图分析，和最终照片无关。
+    private func viewfinderSnapshot() async throws -> UIImage {
+        guard let image = await camera.previewSnapshot(viewAspect: viewAspect) else {
+            throw PlacementAPIError.networkError("取景画面还没准备好，请稍后再试。")
+        }
+        return UIImage(cgImage: image)
+    }
+
+    /// 相册里最新一张照片的小缩略图。没有读取权限时返回 nil，不主动弹权限框。
+    private static func latestLibraryThumbnail() async -> CGImage? {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
+        let options = PHFetchOptions()
+        options.fetchLimit = 1
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        guard let asset = PHAsset.fetchAssets(with: .image, options: options).firstObject else { return nil }
+        let request = PHImageRequestOptions()
+        request.deliveryMode = .highQualityFormat
+        request.resizeMode = .fast
+        request.isNetworkAccessAllowed = true
+        return await withCheckedContinuation { continuation in
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 160, height: 160),
+                                                  contentMode: .aspectFill, options: request) { image, _ in
+                continuation.resume(returning: image?.cgImage)
             }
         }
-        return UIImage()
     }
 
     // MARK: - Capture photo
     private func capturePhoto() {
         guard !isCapturingPhoto else { return }
-        // 记录按下快门这一刻的拍摄模式，精修页会自动带入。
+        // 记录按下快门这一刻的拍摄模式和焦段，精修页和回看页会自动带入。
         let mode = shootingMode
-        isCapturingPhoto = true
+        let lens = camera.zoomLabel
+        let token = UUID()
+        activeCapture = token
         captureError = nil
         shutterSequence += 1
         shutterHaptic.impactOccurred(intensity: 1)
         shutterHaptic.prepare()
         Task {
-            defer { isCapturingPhoto = false }
+            // 传感器一拍完就放开快门；写入相册在后台继续，连拍不用等。
+            let release: @MainActor @Sendable () -> Void = { if activeCapture == token { activeCapture = nil } }
+            defer { release() }
             do {
-                let photo = try await camera.capturePhoto()
-                PhotoModeStore.set(mode, for: photo.id, lens: camera.zoomLabel)
+                let photo = try await camera.capturePhoto(onReadyForNextShot: release)
+                PhotoModeStore.set(mode, for: photo.id, lens: lens)
                 // 拍完只更新左下角缩略图，不弹任何页面：连续换角度拍照不能被打断。
                 // 想看图时由用户自己点缩略图进入纯净看图态。
                 withAnimation(.easeInOut(duration: 0.22)) { capturedPhotos.append(photo) }

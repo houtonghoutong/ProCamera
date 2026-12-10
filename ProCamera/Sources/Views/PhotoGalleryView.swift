@@ -267,7 +267,7 @@ struct PhotoGalleryView: View {
     }
 
     private var pages: some View {
-        // ProRAW 的满分辨率解码很重，看图态只取 2048 px 的预览；其余格式加载满分辨率原图。
+        // ProRAW 的解码很重，看图态只取 2048 px 的预览；其余格式取长边 4096 px 的高清图。
         let selectedIsRAW = selection.map(isRAWAsset) ?? false
         return TabView(selection: $selection) {
             ForEach(photos) { photo in
@@ -768,6 +768,8 @@ struct PhotoGalleryView: View {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     capturedPhotos.removeAll { $0.id == photo.id }
                     recentPhotos.removeAll { $0.id == photo.id }
+                    // 本次拍的照片都删完了：改为展示相册里最近的照片，不会突然变成「暂无照片」。
+                    if capturedPhotos.isEmpty && recentPhotos.isEmpty { loadRecentPhotos() }
                     // 删除后停在原来位置上的那张（也就是下一张）；删的是最后一张就停在前一张。
                     selection = photos.isEmpty ? nil : photos[min(index, photos.count - 1)].id
                 }
@@ -825,6 +827,9 @@ private struct GalleryPhotoPage: View {
     let placeholder: UIImage?
     let onCompare: ((Bool) -> Void)?
 
+    /// 看图态高清图的长边上限。
+    private static let viewingLongEdge: CGFloat = 4096
+
     @State private var image: UIImage?
     @State private var request: PHImageRequestID?
     @State private var requestToken: UUID?
@@ -866,14 +871,18 @@ private struct GalleryPhotoPage: View {
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.version = .original
-        options.resizeMode = fullResolution ? .none : .exact
+        options.resizeMode = .exact
         options.isNetworkAccessAllowed = true
         let token = UUID()
         requestToken = token
-        let scale = min(1, RetouchEngine.previewLongEdge / CGFloat(max(1, max(asset.pixelWidth, asset.pixelHeight))))
-        let proxySize = CGSize(width: Double(asset.pixelWidth) * scale, height: Double(asset.pixelHeight) * scale)
+        // 48MP 原图完整解码要占将近 200 MB 内存，翻几张就可能被系统杀掉。
+        // 长边 4096 px 在 5 倍放大下依然清晰，内存只有原来的四分之一。
+        let longEdge = fullResolution ? Self.viewingLongEdge : RetouchEngine.previewLongEdge
+        let scale = min(1, longEdge / CGFloat(max(1, max(asset.pixelWidth, asset.pixelHeight))))
+        let targetSize = CGSize(width: (Double(asset.pixelWidth) * scale).rounded(),
+                                height: (Double(asset.pixelHeight) * scale).rounded())
         request = PHImageManager.default().requestImage(for: asset,
-                                                       targetSize: fullResolution ? PHImageManagerMaximumSize : proxySize,
+                                                       targetSize: targetSize,
                                                        contentMode: .aspectFit,
                                                        options: options) { image, info in
             let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true

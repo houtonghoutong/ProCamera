@@ -1,65 +1,132 @@
 import Vision
 import CoreImage
 import UIKit
+import os
 
-/// 一帧画面里的检测结果，坐标都是归一化的（原点在左上角）。
+/// 一帧画面里的检测结果，坐标都是相对取景屏幕的归一化坐标（原点在左上角），可以直接和剪影比较。
 struct VisionDetection {
     var persons: [CGRect] = []
     /// 人形检测没有给出有效结果时才做的人脸兜底，用于近景只拍到头肩的情况。
     var faces: [CGRect] = []
 }
 
-/// Runs VNDetectHumanRectanglesRequest on each video frame and reports
-/// the bounding boxes in normalised 0-1 coords (origin top-left).
-/// 人形检测给不出框时（近距离只有头肩），自动再跑一次人脸检测作为兜底。
-final class VisionTracker {
+/// 取景画面（视频帧）和屏幕之间的换算。预览层是铺满裁切（aspect fill）的：
+/// 3:4 的视频帧铺在更细长的屏幕上时，左右两边会被裁掉一截。
+enum ViewfinderGeometry {
+    /// 视频帧里在屏幕上可见的区域（相对视频帧的归一化坐标）。
+    static func visibleRegion(frameAspect: CGFloat, viewAspect: CGFloat) -> CGRect {
+        guard frameAspect > 0, viewAspect > 0, frameAspect.isFinite, viewAspect.isFinite else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        if frameAspect > viewAspect {
+            let width = viewAspect / frameAspect
+            return CGRect(x: (1 - width) / 2, y: 0, width: width, height: 1)
+        }
+        let height = frameAspect / viewAspect
+        return CGRect(x: 0, y: (1 - height) / 2, width: 1, height: height)
+    }
 
+    /// 把视频帧上的归一化矩形换算成屏幕上的归一化矩形。
+    static func viewRect(fromFrame rect: CGRect, frameAspect: CGFloat, viewAspect: CGFloat) -> CGRect {
+        let visible = visibleRegion(frameAspect: frameAspect, viewAspect: viewAspect)
+        return CGRect(x: (rect.minX - visible.minX) / visible.width,
+                      y: (rect.minY - visible.minY) / visible.height,
+                      width: rect.width / visible.width,
+                      height: rect.height / visible.height)
+    }
+}
+
+/// 在取景视频帧上做人形检测，结果换算到屏幕坐标后回调到主线程。
+/// 人形检测给不出框时（近距离只有头肩），自动再跑一次人脸检测作为兜底。
+/// 只有剪影锁定、真正需要判断对齐时才工作，并限制在每秒约 12 次，省电也不和拍照抢算力。
+final class VisionTracker: @unchecked Sendable {
+
+    /// 在主线程回调。
     var onDetection: ((VisionDetection) -> Void)?
 
-    private let requestHandler = VNSequenceRequestHandler()
-    private var isRunning = false
-    private let queue = DispatchQueue(label: "com.procamera.vision", qos: .userInteractive)
+    private struct Config {
+        var isEnabled = false
+        var pose: PoseType = .fullBody
+        /// 取景屏幕的宽高比（宽 / 高）。
+        var viewAspect: CGFloat = 9.0 / 19.5
+        var isBusy = false
+        var lastRun: TimeInterval = 0
+    }
 
+    private let config = OSAllocatedUnfairLock(initialState: Config())
+    private let requestHandler = VNSequenceRequestHandler()
+    private let queue = DispatchQueue(label: "com.procamera.vision", qos: .userInitiated)
+
+    /// 两次检测之间的最短间隔。
+    private static let minimumInterval: TimeInterval = 1.0 / 12
     /// 面积占比小于这个值的人形框当作噪声丢弃。
     private static let minimumPersonArea: CGFloat = 0.002
     private static let minimumFaceConfidence: Float = 0.4
     private static let minimumFaceWidth: CGFloat = 0.03
-    /// 人脸兜底每 3 帧跑一次，中间两帧沿用上一次的结果：既省电，也不会让对齐状态来回跳。
+    /// 人脸兜底每 3 次跑一次，中间两次沿用上一次的结果：既省电，也不会让对齐状态来回跳。
     private static let faceInterval = 3
 
+    // 只在 `queue` 上读写。
     private var faceFrame = 0
     private var cachedFaces: [CGRect] = []
 
+    /// 打开 / 关闭检测，并告诉检测器剪影的姿态（全身姿态找全身，半身姿态找上半身）。
+    func configure(isEnabled: Bool, pose: PoseType, viewAspect: CGFloat) {
+        config.withLock {
+            $0.isEnabled = isEnabled
+            $0.pose = pose
+            if viewAspect > 0, viewAspect.isFinite { $0.viewAspect = viewAspect }
+        }
+    }
+
+    /// 在视频队列上逐帧调用。
     func processBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard !isRunning else { return }
-        isRunning = true
+        let now = ProcessInfo.processInfo.systemUptime
+        let job = config.withLock { state -> Config? in
+            guard state.isEnabled, !state.isBusy, now - state.lastRun >= Self.minimumInterval else { return nil }
+            state.isBusy = true
+            state.lastRun = now
+            return state
+        }
+        guard let job, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            if job != nil { config.withLock { $0.isBusy = false } }
+            return
+        }
         queue.async { [weak self] in
-            defer { self?.isRunning = false }
-            guard let self,
-                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            guard let self else { return }
+            defer { self.config.withLock { $0.isBusy = false } }
+            let width = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+            let height = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+            guard width > 0, height > 0 else { return }
+            let frameAspect = width / height
+            func toView(_ box: CGRect) -> CGRect {
+                ViewfinderGeometry.viewRect(fromFrame: Self.normalized(box), frameAspect: frameAspect,
+                                            viewAspect: job.viewAspect)
+            }
 
             let request = VNDetectHumanRectanglesRequest()
-            request.upperBodyOnly = false
-            do {
-                try self.requestHandler.perform([request], on: pixelBuffer,
-                                                orientation: .up)
-                var detection = VisionDetection()
-                detection.persons = (request.results ?? [])
-                    .map { Self.normalized($0.boundingBox) }
-                    .filter { $0.width * $0.height >= Self.minimumPersonArea }
-                if detection.persons.isEmpty {
-                    if self.faceFrame % Self.faceInterval == 0 {
-                        self.cachedFaces = Self.detectFaces(in: pixelBuffer)
-                    }
-                    self.faceFrame += 1
-                    detection.faces = self.cachedFaces
-                } else {
-                    self.cachedFaces = []
-                    self.faceFrame = 0
+            // 半身剪影找上半身；全身和坐姿要找完整人形，框才和剪影的大小对得上。
+            request.upperBodyOnly = job.pose == .halfBody
+            // 视频帧已经由采集连接转成竖向，和屏幕同向。
+            guard (try? self.requestHandler.perform([request], on: pixelBuffer, orientation: .up)) != nil else { return }
+            var detection = VisionDetection()
+            detection.persons = (request.results ?? [])
+                .map { toView($0.boundingBox) }
+                .filter { $0.width * $0.height >= Self.minimumPersonArea }
+            if detection.persons.isEmpty {
+                if self.faceFrame % Self.faceInterval == 0 {
+                    self.cachedFaces = Self.detectFaces(in: pixelBuffer).map(toView)
                 }
-                DispatchQueue.main.async { self.onDetection?(detection) }
-            } catch {
-                // Silently ignore frame errors
+                self.faceFrame += 1
+                detection.faces = self.cachedFaces
+            } else {
+                self.cachedFaces = []
+                self.faceFrame = 0
+            }
+            DispatchQueue.main.async {
+                // 检测期间剪影被解锁或清除：这一帧作废。
+                guard self.config.withLock({ $0.isEnabled }) else { return }
+                self.onDetection?(detection)
             }
         }
     }
@@ -69,9 +136,9 @@ final class VisionTracker {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         guard (try? handler.perform([request])) != nil else { return [] }
         return (request.results ?? []).compactMap { observation in
-            guard observation.confidence >= minimumFaceConfidence else { return nil }
-            let box = normalized(observation.boundingBox)
-            return box.width >= minimumFaceWidth ? box : nil
+            guard observation.confidence >= minimumFaceConfidence,
+                  observation.boundingBox.width >= minimumFaceWidth else { return nil }
+            return observation.boundingBox
         }
     }
 

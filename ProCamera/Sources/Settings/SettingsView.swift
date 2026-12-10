@@ -39,7 +39,7 @@ struct SettingsView: View {
     @ObservedObject private var memory = RetouchMemoryStore.shared
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Form {
                 Section(header: Text("多模态 API 配置")) {
                     TextField("API Base URL", text: $baseURL)
@@ -151,6 +151,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            // 以前只有点「保存」才会写入，点「完成」或下滑关闭会把刚填的 Key 丢掉。现在关闭时自动保存。
+            .onDisappear(perform: persistConfig)
+            .onChange(of: useMock) { _, value in APIConfig.useMock = value }
             .confirmationDialog("清空全部修图记忆？", isPresented: $confirmClearMemory, titleVisibility: .visible) {
                 Button("清空 \(memory.records.count) 条记忆", role: .destructive) { memory.clear() }
                 Button("取消", role: .cancel) {}
@@ -187,11 +190,18 @@ struct SettingsView: View {
 
     // MARK: - Save
 
+    private func persistConfig() {
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if APIConfig.baseURL != trimmedURL { APIConfig.baseURL = trimmedURL }
+        if APIConfig.modelName != trimmedModel { APIConfig.modelName = trimmedModel }
+        if APIConfig.apiKey != trimmedKey { APIConfig.apiKey = trimmedKey }
+        APIConfig.useMock = useMock
+    }
+
     private func saveConfig() {
-        APIConfig.baseURL   = baseURL
-        APIConfig.apiKey    = apiKey
-        APIConfig.modelName = modelName
-        APIConfig.useMock   = useMock
+        persistConfig()
         saved = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { saved = false }
     }
@@ -199,22 +209,20 @@ struct SettingsView: View {
     // MARK: - Connection test
 
     private func runConnectionTest() {
-        APIConfig.baseURL   = baseURL
-        APIConfig.apiKey    = apiKey
-        APIConfig.modelName = modelName
+        persistConfig()
         testState = .testing
         Task {
             let start = Date()
             // APIConnectivityTest.run now throws PlacementAPIError — same type used everywhere
             let result = await APIConnectivityTest.run(
-                baseURL: baseURL, apiKey: apiKey, modelName: modelName, useMock: useMock)
+                baseURL: APIConfig.baseURL, apiKey: APIConfig.apiKey, modelName: APIConfig.modelName, useMock: useMock)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             switch result {
             case .success:
                 testState = .success(ms: ms)
             case .failure(let err):
                 // PlacementAPIError.localizedDescription already formats the message correctly
-                testState = .failure(msg: err.localizedDescription ?? "未知错误")
+                testState = .failure(msg: err.localizedDescription)
             }
         }
     }

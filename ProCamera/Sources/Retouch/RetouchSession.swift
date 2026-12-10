@@ -138,7 +138,8 @@ final class RetouchSession: ObservableObject {
 
         defer { if generation == loadID { isPreparing = false } }
         do {
-            try await Task.sleep(for: .milliseconds(100))
+            // 左右快速翻看时不为每一张都复制原图、做人像分割：停留片刻才开始准备精修预览。
+            try await Task.sleep(for: .milliseconds(300))
             let file = try await TemporaryPhotoFile.original(from: asset)
             // 美食照片强制跳过人像分割，保证食物纹理锐利清晰。
             let preview = try await engine.prepare(source: file.url, detectsPerson: storedMode != .food)

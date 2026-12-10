@@ -79,6 +79,8 @@ actor RetouchEngine {
     /// 人物蒙版的高斯羽化半径，占画面长边的比例。
     /// 1.5% 的羽化让人物与背景的明暗过渡彻底柔和，不会出现贴纸一样的硬边或白边。
     static let maskFeatherRatio: CGFloat = 0.015
+    /// 线性空间的 18% 中灰：曝光读数按这一点标定。
+    static let middleGray = 0.18
     private let context: CIContext
     private let workingSpace: CGColorSpace
     private let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
@@ -243,10 +245,18 @@ actor RetouchEngine {
         let orientation = decoded.orientation.rawValue
         var metadata: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: 0.96,
-            kCGImagePropertyOrientation: orientation,
-            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFOrientation: orientation]
+            kCGImagePropertyOrientation: orientation
         ]
-        if var exif = decoded.exif {
+        // 成片保留原片的拍摄信息：机型与镜头（TIFF / EXIF）、地点（GPS）、版权（IPTC）。
+        // 苹果私有的 MakerNote 描述的是原片的 HDR 增益等信息，对新像素不再成立，去掉。
+        for key in [kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary, kCGImagePropertyExifAuxDictionary] {
+            if let value = decoded.properties[key] { metadata[key] = value }
+        }
+        var tiff = decoded.properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        tiff[kCGImagePropertyTIFFOrientation] = orientation
+        tiff[kCGImagePropertyTIFFSoftware] = "ProCamera"
+        metadata[kCGImagePropertyTIFFDictionary] = tiff
+        if var exif = decoded.properties[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             exif.removeValue(forKey: kCGImagePropertyExifMakerNote)
             exif[kCGImagePropertyExifPixelXDimension] = pixels.width
             exif[kCGImagePropertyExifPixelYDimension] = pixels.height
@@ -260,7 +270,8 @@ actor RetouchEngine {
         let image: CIImage
         let colorSpace: CGColorSpace
         let orientation: CGImagePropertyOrientation
-        let exif: [CFString: Any]?
+        /// 原片主图的全部元数据（EXIF、TIFF、GPS 等）。
+        let properties: [CFString: Any]
         let sourceFormat: String?
         let isRaw: Bool
     }
@@ -340,7 +351,7 @@ actor RetouchEngine {
         else if type == .jpeg { sourceFormat = "JPEG" }
         else { sourceFormat = type?.preferredFilenameExtension?.uppercased() }
         return DecodedImage(image: result, colorSpace: colorSpace, orientation: orientation,
-                            exif: properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+                            properties: properties,
                             sourceFormat: sourceFormat, isRaw: isRaw)
     }
 
@@ -603,8 +614,9 @@ actor RetouchEngine {
     private func exposure(_ image: CIImage, ev: Double) -> CIImage {
         guard ev != 0 else { return image }
         if ev < 0 { return image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev]) }
-        // Lift the midtones with the requested gain, tapering to zero at display white.
-        let gain = pow(2, ev) - 1
+        // 提亮用高光肩部曲线 y = (1+g)x − g·x²：白场固定不动，高光不会被推爆。
+        // 增益按 18% 中灰标定（y/x = 1 + g·0.82），保证滑块读数就是中间调实际提亮的 EV。
+        let gain = (pow(2, ev) - 1) / (1 - Self.middleGray)
         let shoulder = CIVector(x: 0, y: 1 + gain, z: -gain, w: 0)
         return image.applyingFilter("CIColorClamp").applyingFilter("CIColorPolynomial", parameters: [
             "inputRedCoefficients": shoulder, "inputGreenCoefficients": shoulder, "inputBlueCoefficients": shoulder

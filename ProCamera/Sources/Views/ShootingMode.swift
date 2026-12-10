@@ -46,30 +46,36 @@ enum PhotoModeStore {
         var lens: String?
     }
 
-    static func mode(for assetID: String) -> ShootingMode? {
+    @MainActor static func mode(for assetID: String) -> ShootingMode? {
         load().last { $0.id == assetID }?.mode
     }
 
     /// 拍摄时的焦段标签，没有记录时返回 nil（回看页只显示格式）。
-    static func lens(for assetID: String) -> String? {
+    @MainActor static func lens(for assetID: String) -> String? {
         load().last { $0.id == assetID }?.lens
     }
 
-    static func set(_ mode: ShootingMode, for assetID: String, lens: String? = nil) {
+    @MainActor static func set(_ mode: ShootingMode, for assetID: String, lens: String? = nil) {
         let stored = load()
         // 手动切换场景时不传焦段，沿用这条记录里已有的值。
         let previousLens = stored.last { $0.id == assetID }?.lens
         var entries = stored.filter { $0.id != assetID }
         entries.append(Entry(id: assetID, mode: mode, lens: lens ?? previousLens))
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        cache = entries
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }
 
-    private static func load() -> [Entry] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let entries = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
+    /// 内存缓存：回看页每次刷新界面都会查询，不必每次都从 UserDefaults 解码 500 条记录。
+    @MainActor private static var cache: [Entry]?
+
+    @MainActor private static func load() -> [Entry] {
+        if let cache { return cache }
+        let entries = UserDefaults.standard.data(forKey: key)
+            .flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+        cache = entries
         return entries
     }
 }
