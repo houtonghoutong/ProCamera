@@ -66,7 +66,7 @@ struct CameraView: View {
     private let lensSwitchHaptic = UIImpactFeedbackGenerator(style: .soft)
     @State private var shutterHaptic = UIImpactFeedbackGenerator(style: .medium)
 
-    /// 取景区（全屏预览）的尺寸，用来把视频帧坐标换算到屏幕上。
+    /// 3:4 取景区的尺寸，用来把视频帧坐标换算到屏幕上。
     @State private var viewportSize: CGSize = .zero
 
     @AppStorage("isLevelEnabled") private var isLevelEnabled = true
@@ -74,21 +74,15 @@ struct CameraView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreviewView(session: camera.session,
-                              canAdjustExposure: focusPoint != nil,
-                              onTapFocus: showFocusAt,
-                              onExposureDrag: adjustExposure,
-                              onPinch: handleZoomPinch)
-                .ignoresSafeArea()
-            focusOverlay
-            if shootingMode == .portrait {
-                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch,
-                                      pinchActivity: pinchActivity, onPinch: handleZoomPinch)
-                    .ignoresSafeArea()
-            } else if let grid = landscapeGrid {
-                CompositionGridOverlay(grid: grid)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
+            GeometryReader { geo in
+                // 取景框和照片同为 3:4：屏幕上看到的就是最终拍到的，不再被全屏铺满裁掉两侧。
+                let width = geo.size.width
+                let height = min(width / Self.photoAspect, geo.size.height)
+                viewfinder
+                    .frame(width: height * Self.photoAspect, height: height)
+                    .clipped()
+                    .position(x: width / 2,
+                              y: min(Self.viewfinderTopInset, geo.size.height - height) + height / 2)
             }
             ViewfinderLevel(isEnabled: isLevelEnabled, isInForeground: scenePhase == .active && !showGallery)
                 .zIndex(1)
@@ -102,14 +96,6 @@ struct CameraView: View {
                 bottomControls
             }
             .zIndex(3)
-        }
-        .background {
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { viewportSize = geo.size }
-                    .onChange(of: geo.size) { _, size in viewportSize = size }
-            }
-            .ignoresSafeArea()
         }
         .task {
             // 先接好逐帧回调，再启动会话。
@@ -139,6 +125,37 @@ struct CameraView: View {
         }
     }
 
+    /// 照片的宽高比（竖拿 3:4）。
+    private static let photoAspect: CGFloat = 3.0 / 4.0
+    /// 取景框顶部距安全区的距离，留出顶部按钮。
+    private static let viewfinderTopInset: CGFloat = 52
+
+    /// 3:4 取景区：预览、对焦框、剪影和构图线共用同一个坐标系，与照片画幅一一对应。
+    private var viewfinder: some View {
+        ZStack {
+            CameraPreviewView(session: camera.session,
+                              canAdjustExposure: focusPoint != nil,
+                              onTapFocus: showFocusAt,
+                              onExposureDrag: adjustExposure,
+                              onPinch: handleZoomPinch)
+            focusOverlay
+            if shootingMode == .portrait {
+                SilhouetteOverlayView(state: $silhouette, matchGreen: isMatch,
+                                      pinchActivity: pinchActivity, onPinch: handleZoomPinch)
+            } else if let grid = landscapeGrid {
+                CompositionGridOverlay(grid: grid)
+                    .transition(.opacity)
+            }
+        }
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { viewportSize = geo.size }
+                    .onChange(of: geo.size) { _, size in viewportSize = size }
+            }
+        }
+    }
+
     @ViewBuilder
     private var focusOverlay: some View {
         if let focusPoint {
@@ -149,7 +166,6 @@ struct CameraView: View {
                                        sunOffset: x + 58 <= geo.size.width ? 46 : -46)
                     .position(x: x, y: y)
             }
-            .ignoresSafeArea()
             .allowsHitTesting(false)
             .transition(.opacity)
         }
@@ -574,7 +590,7 @@ struct CameraView: View {
     }
 
     private var viewAspect: CGFloat {
-        viewportSize.height > 0 ? viewportSize.width / viewportSize.height : 9.0 / 19.5
+        viewportSize.height > 0 ? viewportSize.width / viewportSize.height : Self.photoAspect
     }
 
     private func configureTracker() {
@@ -637,6 +653,9 @@ struct CameraView: View {
         // (lastSampleBuffer) and send it to the API for composition analysis.
         // This path never touches the preview layer and is completely separate from
         // the AVCapturePhotoOutput pipeline — it has nothing to do with the final photo.
+        // 本机实际提供的预设焦段：提示词和返回值校验都只用这一份列表。
+        let available = camera.availableLenses.map(\.id)
+        let currentID = camera.nearestLens?.id ?? "未知"
         Task {
             defer {
                 isAnalyzing = false
@@ -645,7 +664,8 @@ struct CameraView: View {
             }
             do {
                 let image = try await viewfinderSnapshot()
-                let result = try await PlacementAPIClient.shared.requestPlacement(image: image, currentLens: camera.nearestLens?.id ?? "1x")
+                let result = try await PlacementAPIClient.shared.requestPlacement(
+                    image: image, currentLens: currentID, availableLenses: available)
                 // 请求期间切换了拍摄模式，结果作废。
                 guard generation == analysisGeneration else { return }
                 guard result.box.count == 4 else {
@@ -666,8 +686,11 @@ struct CameraView: View {
                     pose: result.pose, isLocked: false)
 
                 // A manual selection made while the request was in flight takes precedence.
+                // 人像只给焦段建议、不自动切镜；返回值同样只认本机列表里的预设 ID。
                 if selectionRevision == lensSelectionRevision,
-                   let id = result.recommendedLens, id != camera.currentLens?.id {
+                   let id = LensCandidates.validate(result.recommendedLens,
+                                                    candidates: LensCandidates.forPortrait(available: available)),
+                   id != camera.currentLens?.id {
                     recommendedLens = camera.availableLenses.first { $0.id == id }
                 }
 
@@ -704,7 +727,8 @@ struct CameraView: View {
         let mode = shootingMode
         let selectionRevision = lensSelectionRevision
         let generation = analysisGeneration
-        let currentID = camera.nearestLens?.id ?? "1x"
+        // 本机实际提供的预设焦段：提示词和返回值校验都只用这一份列表。
+        let currentID = camera.nearestLens?.id ?? "未知"
         let available = camera.availableLenses.map(\.id)
 
         Task {
@@ -724,16 +748,26 @@ struct CameraView: View {
                     landscapeTip = result.moveTip
                 }
 
-                let target = result.recommendedLens.flatMap { id in
-                    camera.availableLenses.first { $0.id == id }
-                }
-                // 请求期间用户手动点过焦段或捏合变焦时，始终尊重手动选择，不再自动切镜。
-                // 用户停在两档之间时，AI 也只给建议，不替他切镜——AI 绝不主动使用数码变焦。
-                if selectionRevision == lensSelectionRevision,
-                   let target, let previous = camera.currentLens, target.id != previous.id {
-                    autoSwitchLens(to: target, from: previous, reason: result.reason)
-                } else {
-                    if let target, target.id != camera.currentLens?.id { recommendedLens = target }
+                // 用发给 AI 的同一份候选列表校验返回值；不在列表里的倍率不会切镜。
+                let candidates = mode == .food
+                    ? LensCandidates.forFood(available: available)
+                    : LensCandidates.forLandscape(available: available)
+                let decision = LensCandidates.decide(
+                    recommended: result.recommendedLens, candidates: candidates,
+                    currentLens: camera.currentLens?.id,
+                    // 请求期间用户手动点过焦段或捏合变焦时，始终尊重手动选择，不再自动切镜。
+                    manualSelectionChanged: selectionRevision != lensSelectionRevision)
+                let lenses = camera.availableLenses
+                switch decision {
+                case .autoSwitch(let id):
+                    if let target = lenses.first(where: { $0.id == id }), let previous = camera.currentLens {
+                        autoSwitchLens(to: target, from: previous, reason: result.reason)
+                    }
+                case .suggest(let id):
+                    // 用户停在两档之间时，AI 也只给建议，不替他切镜——AI 绝不主动使用数码变焦。
+                    recommendedLens = lenses.first { $0.id == id }
+                    if let reason = result.reason { showAITip(lightTip: nil, reason: reason) }
+                case .keep:
                     if let reason = result.reason { showAITip(lightTip: nil, reason: reason) }
                 }
             } catch {

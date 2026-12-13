@@ -32,6 +32,19 @@ struct PlacementResponse: Codable {
         recommendedLens = try? values.decode(String.self, forKey: .recommendedLens)
         lightTip = try? values.decode(String.self, forKey: .lightTip)
     }
+
+    private init(box: [Double], pose: PoseType, reason: String, recommendedLens: String?, lightTip: String?) {
+        self.box = box
+        self.pose = pose
+        self.reason = reason
+        self.recommendedLens = recommendedLens
+        self.lightTip = lightTip
+    }
+
+    /// 替换焦段建议（校验不通过时传 nil），站位和光线建议保持不变。
+    func withLens(_ lens: String?) -> PlacementResponse {
+        PlacementResponse(box: box, pose: pose, reason: reason, recommendedLens: lens, lightTip: lightTip)
+    }
 }
 
 enum PoseType: String, Codable, CaseIterable {

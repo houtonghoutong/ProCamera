@@ -297,46 +297,27 @@ final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
     private func buildLensCatalog() {
         guard let device = virtualDevice else { return }
         let constituents = device.constituentDevices
-        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { $0.doubleValue }
         let hasUltraWide = constituents.contains { $0.deviceType == .builtInUltraWideCamera }
         let hasTelephoto = constituents.contains { $0.deviceType == .builtInTelephotoCamera }
-        // 虚拟设备上 zoomFactor 1.0 是超广角，第一个切换点就是广角主摄；没有超广角时 1.0 就是主摄。
-        wideZoom = hasUltraWide ? (switchOvers.first ?? 2) : 1
-
-        var lenses: [CameraLens] = []
-        if hasUltraWide {
-            lenses.append(CameraLens(id: "0.5x", label: "0.5×", zoom: 1,
-                                     deviceType: .builtInUltraWideCamera, internalZoom: 1))
+        // 焦段 ID 全部由设备真实的切换点推出（16 Pro Max → 5x，17 Pro Max → 4x），不写死。
+        let specs = LensCatalog.plan(hasUltraWide: hasUltraWide, hasTelephoto: hasTelephoto,
+                                     switchOvers: switchOvers)
+        wideZoom = CGFloat(specs.first { $0.role == .wide }?.zoom ?? 1)
+        let lenses = specs.map { spec -> CameraLens in
+            let (deviceType, internalZoom): (AVCaptureDevice.DeviceType, CGFloat) = switch spec.role {
+            case .ultraWide: (.builtInUltraWideCamera, 1)
+            case .wide: (.builtInWideAngleCamera, 1)
+            case .wideCrop: (.builtInWideAngleCamera, 2)
+            case .telephoto: (.builtInTelephotoCamera, 1)
+            }
+            return CameraLens(id: spec.id, label: spec.label, zoom: CGFloat(spec.zoom),
+                              deviceType: deviceType, internalZoom: internalZoom)
         }
-        lenses.append(CameraLens(id: "1x", label: "1×", zoom: wideZoom,
-                                 deviceType: .builtInWideAngleCamera, internalZoom: 1))
-        let teleZoom = hasTelephoto ? switchOvers.last : nil
-        // 2× 是主摄传感器中央的裁切（光学品质）；长焦正好落在 2× 时两者是同一个焦段。
-        if teleZoom.map({ abs($0 - wideZoom * 2) > 0.01 }) ?? true {
-            lenses.append(CameraLens(id: "2x", label: "2×", zoom: wideZoom * 2,
-                                     deviceType: .builtInWideAngleCamera, internalZoom: 2))
-        }
-        if let teleZoom {
-            lenses.append(Self.teleLens(zoom: teleZoom, wideZoom: wideZoom,
-                                        deviceType: .builtInTelephotoCamera))
-        }
-        lenses.sort { $0.zoom < $1.zoom }
+        print("[ProCamera] lens catalog: \(lenses.map(\.id)) switchOvers=\(switchOvers)")
         lensCatalog = lenses
         // Publish to UI (async – UI only); sessionQueue keeps its own copy in lensCatalog.
         DispatchQueue.main.async { self.availableLenses = lenses }
-    }
-
-    private static func teleLens(zoom: CGFloat, wideZoom: CGFloat,
-                                 deviceType: AVCaptureDevice.DeviceType) -> CameraLens {
-        let ratio = zoom / wideZoom
-        let rounded = ratio.rounded()
-        if abs(ratio - rounded) < 0.05 {
-            return CameraLens(id: "\(Int(rounded))x", label: "\(Int(rounded))×", zoom: zoom,
-                              deviceType: deviceType, internalZoom: 1)
-        }
-        let text = String(format: "%.1f", ratio)
-        return CameraLens(id: "\(text)x", label: "\(text)×", zoom: zoom,
-                          deviceType: deviceType, internalZoom: 1)
     }
 
     // MARK: - Zoom (sessionQueue)

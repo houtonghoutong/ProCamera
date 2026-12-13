@@ -89,9 +89,10 @@ final class PlacementAPIClient {
     }
 
     // MARK: - Main entry — throws PlacementAPIError for specific failure reporting
-    // `currentLens` is the id of the lens currently active ("0.5x"/"1x"/"2x"/"5x"),
-    // passed into the prompt so the model only ever recommends from that same whitelist.
-    func requestPlacement(image: UIImage, currentLens: String) async throws -> PlacementResponse {
+    // `availableLenses` 是 CameraManager.availableLenses 的 ID（本机实际提供的预设焦段）。
+    // 提示词和返回值校验用的是同一份列表；不在列表里的倍率会被丢弃，只保留站位和光线建议。
+    func requestPlacement(image: UIImage, currentLens: String, availableLenses: [String]) async throws -> PlacementResponse {
+        let candidates = LensCandidates.forPortrait(available: availableLenses)
         // Mock / no-key fast path
         if APIConfig.useMock || APIConfig.apiKey.isEmpty {
             try await Task.sleep(nanoseconds: 300_000_000)
@@ -107,22 +108,23 @@ final class PlacementAPIClient {
         {
           "box": [x, y, width, height],
           "pose": "full_body" | "half_body" | "seated",
-          "recommended_lens": "0.5x" | "1x" | "2x" | "5x",
+          "recommended_lens": \(LensPrompt.jsonValue(candidates)),
           "light_tip": "不超过15字的中文光线或背景建议",
           "reason": "不超过15字的中文构图理由"
         }
         坐标为 0~1 归一化比例（原点在左上角，x 向右，y 向下）。
         根据画面内容选择合适的站位，避免遮挡主要景物，遵循三分法或黄金比例。
-        recommended_lens 只能从 ["0.5x", "1x", "2x", "5x"] 中选择，严禁发明其他倍率；如果当前镜头已经合适，就原样返回当前镜头。
+        \(LensPrompt.portraitRule(candidates: candidates, currentLens: currentLens))
         """
         let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 300)
-        return try decodeResponse(PlacementResponse.self, from: content)
+        let response = try decodeResponse(PlacementResponse.self, from: content)
+        return response.withLens(LensCandidates.validate(response.recommendedLens, candidates: candidates))
     }
 
     // MARK: - AI 风景取景
     // 复用同一视觉模型（enable_thinking: false，预览图 ≤768px），推荐焦段严格限定在白名单内。
     func requestLandscape(image: UIImage, currentLens: String, availableLenses: [String]) async throws -> LandscapeResponse {
-        let candidates = LandscapeLens.whitelist.filter { availableLenses.isEmpty || availableLenses.contains($0) }
+        let candidates = LensCandidates.forLandscape(available: availableLenses)
         if APIConfig.useMock || APIConfig.apiKey.isEmpty {
             try await Task.sleep(nanoseconds: 300_000_000)
             return mockLandscape(currentLens: currentLens, candidates: candidates)
@@ -131,29 +133,27 @@ final class PlacementAPIClient {
         guard let imageData = image.jpegData(compressionQuality: 0.6) else {
             throw PlacementAPIError.imageEncodingFailed
         }
-        let lensList = candidates.map { "\"\($0)\"" }.joined(separator: ", ")
         let prompt = """
         你是一位专业风光摄影师。当前使用的焦段是 \(currentLens)。请分析这张取景画面，判断最适合的焦段与构图方式。
         严格以 JSON 格式返回，不要包含任何其他文字：
         {
-          "recommended_lens": "0.5x" | "1x" | "2x" | "5x",
+          "recommended_lens": \(LensPrompt.jsonValue(candidates)),
           "composition_grid": "thirds" | "center" | "diagonal" | "none",
           "move_tip": "不超过15字的机位或角度调整建议",
           "reason": "不超过15字的焦段与构图理由"
         }
-        recommended_lens 只能从 [\(lensList)] 中选择，严禁发明其他倍率；广阔场景、强前景用 0.5x，
-        压缩远景层次、提取局部用 2x 或 5x。如果当前焦段已经合适，就原样返回 \(currentLens)。
+        \(LensPrompt.landscapeRule(candidates: candidates, currentLens: currentLens))
         composition_grid：地平线或主体适合三分法用 thirds，对称或居中主体用 center，有明显斜线引导用 diagonal，否则 none。
         """
         let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 200)
-        return try decodeScene(content, whitelist: candidates)
+        return try decodeScene(content, candidates: candidates)
     }
 
     // MARK: - AI 美食取景
     // 复用同一视觉模型（enable_thinking: false，预览图 ≤768px）。焦段只在 1x / 2x 之间选，
     // 重点给出拍摄角度建议。
     func requestFood(image: UIImage, currentLens: String, availableLenses: [String]) async throws -> LandscapeResponse {
-        let candidates = FoodLens.whitelist.filter { availableLenses.isEmpty || availableLenses.contains($0) }
+        let candidates = LensCandidates.forFood(available: availableLenses)
         if APIConfig.useMock || APIConfig.apiKey.isEmpty {
             try await Task.sleep(nanoseconds: 300_000_000)
             return mockFood(currentLens: currentLens, candidates: candidates)
@@ -162,44 +162,42 @@ final class PlacementAPIClient {
         guard let imageData = image.jpegData(compressionQuality: 0.6) else {
             throw PlacementAPIError.imageEncodingFailed
         }
-        let lensList = candidates.map { "\"\($0)\"" }.joined(separator: ", ")
         let prompt = """
         你是一位专业美食摄影师。当前使用的焦段是 \(currentLens)。请分析这张取景画面，判断最适合的焦段与拍摄角度。
         严格以 JSON 格式返回，不要包含任何其他文字：
         {
-          "recommended_lens": "1x" | "2x",
+          "recommended_lens": \(LensPrompt.jsonValue(candidates)),
           "composition_grid": "thirds" | "center" | "diagonal" | "none",
           "move_tip": "不超过18字的拍摄角度建议",
           "reason": "不超过15字的焦段与构图理由"
         }
-        recommended_lens 只能从 [\(lensList)] 中选择，严禁发明其他倍率。优先用 2x 虚化杂乱桌面、突出食物主体；
-        只有整桌菜品需要完整收纳时才用 1x；绝不使用 0.5x 广角，以免食物边缘畸变。如果当前焦段已经合适，就原样返回当前镜头。
+        \(LensPrompt.foodRule(candidates: candidates, currentLens: currentLens))
         move_tip 重点给出拍摄角度建议，例如"建议 45° 侧俯拍突出层次"或"90° 垂直俯拍居中对齐"，不要写无关内容。
         composition_grid：单个菜品居中用 center，多个菜品或桌面摆盘用 thirds，有斜线引导用 diagonal，否则 none。
         """
         let content = try await imageResponse(jpeg: imageData, prompt: prompt, maxTokens: 200)
-        return try decodeScene(content, whitelist: candidates)
+        return try decodeScene(content, candidates: candidates)
     }
 
-    /// 解析取景建议；模型给出的焦段不在当前模式的白名单里时直接丢弃，其余字段照常返回。
-    private func decodeScene(_ text: String, whitelist: [String]) throws -> LandscapeResponse {
+    /// 解析取景建议；模型给出的焦段不在本机候选列表里时直接丢弃（不就近凑），其余字段照常返回。
+    private func decodeScene(_ text: String, candidates: [String]) throws -> LandscapeResponse {
         let response = try decodeResponse(LandscapeResponse.self, from: text)
-        guard let lens = response.recommendedLens, !whitelist.contains(lens) else { return response }
-        return LandscapeResponse(recommendedLens: nil, compositionGrid: response.compositionGrid,
-                                 moveTip: response.moveTip, reason: response.reason)
+        return LandscapeResponse(
+            recommendedLens: LensCandidates.validate(response.recommendedLens, candidates: candidates),
+            compositionGrid: response.compositionGrid, moveTip: response.moveTip, reason: response.reason)
     }
 
     /// 本地 Mock：模拟一次切镜，便于离线体验自动切镜与撤销。
     private func mockLandscape(currentLens: String, candidates: [String]) -> LandscapeResponse {
+        // 只在本机候选里挑：先去最长焦段，已经在最长焦段就去最短焦段；没有候选就不切镜。
         let lens: String?
         let reason: String
-        if currentLens != "5x", candidates.contains("5x") {
-            lens = "5x"; reason = "压缩远山层次（Mock）"
-        } else if currentLens != "0.5x", candidates.contains("0.5x") {
-            lens = "0.5x"; reason = "收纳更多前景（Mock）"
+        if let longest = candidates.last, longest != currentLens {
+            lens = longest; reason = "压缩远山层次（Mock）"
+        } else if let shortest = candidates.first, shortest != currentLens {
+            lens = shortest; reason = "收纳更多前景（Mock）"
         } else {
-            lens = candidates.first { $0 != currentLens } ?? currentLens
-            reason = "换个视角试试（Mock）"
+            lens = nil; reason = "保持当前焦段（Mock）"
         }
         return LandscapeResponse(recommendedLens: lens, compositionGrid: .thirds,
                                  moveTip: "压低机位，地平线放下三分线", reason: reason)
@@ -207,7 +205,7 @@ final class PlacementAPIClient {
 
     /// 本地 Mock：美食模式优先 2×（虚化杂乱桌面、避免广角畸变），并给出一条角度建议。
     private func mockFood(currentLens: String, candidates: [String]) -> LandscapeResponse {
-        let lens = candidates.contains("2x") ? "2x" : (candidates.first ?? "1x")
+        let lens = candidates.contains("2x") ? "2x" : candidates.first
         let alreadyThere = lens == currentLens
         return LandscapeResponse(
             recommendedLens: lens,
